@@ -144,6 +144,6 @@ srv.on("upgrade", (req, socket) => {
     socket.on("error", gone);
 });
 
-srv.listen(PORT, "0.0.0.0", () => console.log("tictactoe server on :" + PORT + "  db=" + DB_PATH));
+srv.listen(PORT, process.env.IP || "0.0.0.0", () => console.log("tictactoe server on :" + PORT + "  db=" + DB_PATH));
 process.on("SIGTERM", () => { try { db.close(); } catch (e) {} process.exit(0); });
 process.on("uncaughtException", (e) => console.error("uncaught", e));
