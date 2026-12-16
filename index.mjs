@@ -30,8 +30,14 @@ const sql = {
         st.run(...a); return { toArray: () => [] };
     },
 };
+let ADMIN_HTML = "";
+try { ADMIN_HTML = fs.readFileSync(new URL("./admin.html", import.meta.url), "utf8"); } catch (e) {}
 const hub = new Hub();
-const app = new App(sql, { originOk });
+const app = new App(sql, {
+    originOk,
+    adminKey: process.env.ADMIN_KEY || "",            // رمز پنل ادمین (حداقل ۱۲ حرف)
+    badWords: (process.env.BAD_WORDS || "").split(",").map((x) => x.trim()).filter(Boolean),
+});
 
 const clientIp = (q) => String(q.headers["x-real-ip"] || String(q.headers["x-forwarded-for"] || "").split(",")[0].trim() || q.socket.remoteAddress || "local");
 
@@ -39,6 +45,11 @@ const clientIp = (q) => String(q.headers["x-real-ip"] || String(q.headers["x-for
 const srv = http.createServer(async (q, r) => {
     try {
         const url = new URL(q.url, "http://x");
+        // پنل ادمین: از همین سرور سرو میشه (روی سایت بازی نیست). فقط با ADMIN_KEY کار می‌کنه.
+        if (url.pathname === "/admin" && ADMIN_HTML && (process.env.ADMIN_KEY || "").length >= 12) {
+            r.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex", "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'" });
+            return r.end(ADMIN_HTML);
+        }
         if (!url.pathname.startsWith("/api/")) {
             r.writeHead(200, { "Content-Type": "text/plain" });
             return r.end("tictactoe server is running");
@@ -48,6 +59,8 @@ const srv = http.createServer(async (q, r) => {
         const headers = {};
         for (const [k, v] of Object.entries(q.headers)) headers[k] = Array.isArray(v) ? v.join(",") : v;
         headers["cf-connecting-ip"] = clientIp(q);
+        // درخواست‌های پنل ادمین از خود همین سرور میان؛ هدر Origin‌شون رو نادیده می‌گیریم
+        if (url.pathname.startsWith("/api/admin/") && headers.origin && headers.host && /^https?:\/\/([^/]+)$/.test(headers.origin) && headers.origin.split("//")[1] === headers.host) delete headers.origin;
         const req = new Request("http://x" + q.url, {
             method: q.method, headers,
             body: ["GET", "HEAD", "OPTIONS"].includes(q.method) ? undefined : Buffer.concat(chunks),

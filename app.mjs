@@ -1,5 +1,6 @@
 // منطق حساب کاربری، رتبه‌بندی، دوستی و دعوت به بازی.
 // بدون وابستگی به Cloudflare: فقط یه «sql.exec(query, ...args)» لازم داره (توی تست با node:sqlite).
+import { makeBadCheck } from "./badwords.mjs";
 const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
 const KEY_RE = /^[0-9a-f]{64}$/;
 const ROOM_RE = /^[A-Z0-9]{5}$/;
@@ -27,6 +28,9 @@ export class App {
         this.sql = sql;
         this.now = opts.now || (() => Date.now());
         this.originOk = opts.originOk || (() => true);
+        this.adminKey = String(opts.adminKey || "");
+        this.badName = makeBadCheck(opts.badWords || []);
+        this.games = new Map();       // شناسه‌ی بازی -> { t, p: {نام: حریفش} } برای تأیید هویت حریف
         this.online = new Map();      // نام (کوچیک) -> مجموعه‌ی اتصال‌ها
         this.pending = new Map();     // گزارش نتیجه‌ی بازی‌ها تا تأیید طرف مقابل
         this.hits = new Map();        // محدودیت تعداد درخواست
@@ -36,7 +40,12 @@ export class App {
             `CREATE TABLE IF NOT EXISTS friends (a TEXT, b TEXT, PRIMARY KEY (a, b))`,
             `CREATE TABLE IF NOT EXISTS requests (f TEXT, t TEXT, PRIMARY KEY (f, t))`,
             `CREATE TABLE IF NOT EXISTS pairs (k TEXT PRIMARY KEY, n INTEGER)`,
+            `CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, rep TEXT, tgt TEXT, why TEXT, ctx TEXT, ver INTEGER DEFAULT 0, st TEXT DEFAULT 'open')`,
         ]) this.sql.exec(q);
+        // ستون‌های جدید (برای دیتابیس‌های قدیمی؛ اگه از قبل باشن خطا رو نادیده می‌گیریم)
+        for (const c of ["warns INTEGER DEFAULT 0", "ban INTEGER DEFAULT 0", "banwhy TEXT DEFAULT ''", "notice TEXT DEFAULT ''", "autow INTEGER DEFAULT 0"]) {
+            try { this.sql.exec("ALTER TABLE users ADD COLUMN " + c); } catch (e) {}
+        }
     }
 
     all(q, ...a) { return this.sql.exec(q, ...a).toArray(); }
@@ -58,7 +67,7 @@ export class App {
         const h = { "Content-Type": "application/json", "Vary": "Origin" };
         if (origin && this.originOk(origin)) {
             h["Access-Control-Allow-Origin"] = origin;
-            h["Access-Control-Allow-Headers"] = "Content-Type, Authorization";
+            h["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Admin-Key";
             h["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
         }
         return h;
@@ -91,6 +100,7 @@ export class App {
                 const { u, k } = body;
                 if (typeof u !== "string" || !NAME_RE.test(u) || typeof k !== "string" || !KEY_RE.test(k)) return J({ e: "bad" }, 400);
                 const ln = u.toLowerCase();
+                if (this.badName(u)) return J({ e: "badname" }, 400);
                 if (this.one("SELECT 1 AS x FROM users WHERE lname=?", ln)) return J({ e: "taken" }, 409);
                 const salt = rand(16);
                 this.sql.exec("INSERT INTO users (lname,name,salt,hash,created) VALUES (?,?,?,?,?)", ln, u, salt, await sha256(salt + k), this.now());
@@ -102,9 +112,10 @@ export class App {
                 if (typeof u !== "string" || !NAME_RE.test(u) || typeof k !== "string" || !KEY_RE.test(k)) return J({ e: "bad" }, 400);
                 const ln = u.toLowerCase();
                 if (this.limited("lu:" + ln, 10, 600e3)) return J({ e: "rate" }, 429);
-                const row = this.one("SELECT salt, hash FROM users WHERE lname=?", ln);
+                const row = this.one("SELECT salt, hash, ban, banwhy FROM users WHERE lname=?", ln);
                 const h = await sha256((row ? row.salt : "x") + k);
                 if (!row || !same(h, row.hash)) return J({ e: "bad" }, 401);
+                if (row.ban === -1 || row.ban > this.now()) return J({ e: "banned", until: row.ban, why: row.banwhy || "" }, 403);
                 return J({ token: await this.newSession(ln), me: this.me(ln) });
             }
             case "/api/me": {
@@ -139,22 +150,130 @@ export class App {
                 return J({ ok: 1 });
             }
             case "/api/leaderboard": {
-                const top = this.all("SELECT name AS n, avatar AS a, rating AS r, w, l, d FROM users WHERE w+l+d>0 ORDER BY rating DESC, w DESC, lname ASC LIMIT 50");
+                const top = this.all("SELECT name AS n, avatar AS a, rating AS r, w, l, d FROM users WHERE w+l+d>0 AND NOT (ban=-1 OR ban>?) ORDER BY rating DESC, w DESC, lname ASC LIMIT 50", this.now());
                 let me = null;
                 const ln = await this.auth(req);
                 if (ln) {
                     const m = this.one("SELECT name AS n, avatar AS a, rating AS r, w, l, d FROM users WHERE lname=?", ln);
                     if (m && m.w + m.l + m.d > 0) {
-                        m.rank = this.one("SELECT COUNT(*) AS c FROM users WHERE w+l+d>0 AND (rating>? OR (rating=? AND w>?) OR (rating=? AND w=? AND lname<?))", m.r, m.r, m.w, m.r, m.w, ln).c + 1;
+                        m.rank = this.one("SELECT COUNT(*) AS c FROM users WHERE w+l+d>0 AND NOT (ban=-1 OR ban>?) AND (rating>? OR (rating=? AND w>?) OR (rating=? AND w=? AND lname<?))", this.now(), m.r, m.r, m.w, m.r, m.w, ln).c + 1;
                         me = m;
                     }
                 }
                 return J({ top, me });
             }
+            case "/api/report":
+                return this.handleReport(req, body, J);
             case "/api/ping":
                 return J({ ok: 1 });
+            case "/api/admin/reports":
+            case "/api/admin/act":
+            case "/api/admin/user":
+                return this.handleAdmin(req, path, body, ip, J);
         }
         return J({ e: "nf" }, 404);
+    }
+
+    // ---------- گزارش کاربران ----------
+    cleanLine(x, n) {
+        return String(x == null ? "" : x).replace(/[\u0000-\u001f\u007f<>]/g, "").trim().slice(0, n);
+    }
+    mutual(g, a, b) {
+        const e = typeof g === "string" ? this.games.get(g) : null;
+        return !!e && e.p[a] === b && e.p[b] === a;
+    }
+    async handleReport(req, body, J) {
+        const me = await this.auth(req);
+        if (!me) return J({ e: "auth" }, 401);
+        const why = ["chat", "name", "cheat", "other"].includes(body.why) ? body.why : null;
+        if (!why || typeof body.u !== "string" || !NAME_RE.test(body.u)) return J({ e: "bad" }, 400);
+        const tgt = body.u.toLowerCase();
+        if (tgt === me) return J({ e: "self" }, 400);
+        if (!this.one("SELECT 1 AS x FROM users WHERE lname=?", tgt)) return J({ e: "nouser" }, 404);
+        if (this.limited("rp:" + me, 8, 864e5)) return J({ e: "rate" }, 429);
+        const t = this.now();
+        if (this.one("SELECT 1 AS x FROM reports WHERE rep=? AND tgt=? AND ts>?", me, tgt, t - 864e5)) return J({ ok: 1, dup: 1 });
+
+        const ctx = (Array.isArray(body.ctx) ? body.ctx.slice(0, 6) : []).map((x) => this.cleanLine(x, 40)).filter(Boolean).join("\n");
+        const ver = this.mutual(body.g, me, tgt) ? 1 : 0;
+        this.sql.exec("INSERT INTO reports (ts,rep,tgt,why,ctx,ver) VALUES (?,?,?,?,?,?)", t, me, tgt, why, ctx, ver);
+        this.sql.exec("DELETE FROM reports WHERE st!='open' AND ts<?", t - 90 * 864e5);
+
+        // چند نفر مستقل گزارش کنن => هشدار خودکار (فقط هشدار؛ بن همیشه با ادمینه)
+        const c = this.one("SELECT COUNT(DISTINCT rep) AS c FROM reports WHERE tgt=? AND st='open' AND ts>?", tgt, t - 7 * 864e5).c;
+        const row = this.one("SELECT autow FROM users WHERE lname=?", tgt);
+        if (c >= 3 && row && t - (row.autow || 0) > 3 * 864e5) {
+            this.sql.exec("UPDATE users SET notice='auto', autow=? WHERE lname=?", t, tgt);
+            this.sendTo(tgt, { k: "notice", text: "auto" });
+        }
+        return J({ ok: 1 });
+    }
+
+    // ---------- پنل ادمین ----------
+    async handleAdmin(req, path, body, ip, J) {
+        if (this.adminKey.length < 12) return J({ e: "nf" }, 404);
+        const h = this.hits.get("adf:" + ip), t = this.now();
+        if (h && h.n > 8 && t - h.t < 600e3) return J({ e: "rate" }, 429);
+        if (!same(req.headers.get("X-Admin-Key") || "", this.adminKey)) {
+            this.limited("adf:" + ip, 8, 600e3);
+            return J({ e: "auth" }, 401);
+        }
+        const url = new URL(req.url);
+        const rows = (q, ...a) => this.all(q, ...a);
+
+        if (path === "/api/admin/reports") {
+            const rs = rows("SELECT id, ts, rep, tgt, why, ctx, ver FROM reports WHERE st='open' ORDER BY ts DESC LIMIT 300");
+            const by = new Map();
+            for (const r of rs) {
+                let g = by.get(r.tgt);
+                if (!g) {
+                    const u = this.one("SELECT name, warns, ban, banwhy, autow, rating, w, l, d FROM users WHERE lname=?", r.tgt) || {};
+                    g = { tgt: r.tgt, name: u.name || r.tgt, warns: u.warns || 0, ban: u.ban || 0, banwhy: u.banwhy || "", auto: !!u.autow, rating: u.rating, games: (u.w || 0) + (u.l || 0) + (u.d || 0), list: [], reps: new Set() };
+                    by.set(r.tgt, g);
+                }
+                g.list.push({ id: r.id, ts: r.ts, rep: r.rep, why: r.why, ctx: r.ctx, ver: r.ver });
+                g.reps.add(r.rep);
+            }
+            const out = [...by.values()].map((g) => ({ ...g, reps: g.reps.size })).sort((a, b) => b.reps - a.reps || b.list.length - a.list.length);
+            const banned = rows("SELECT name, ban, banwhy FROM users WHERE ban=-1 OR ban>? ORDER BY name", t);
+            return J({ reports: out, banned, now: t });
+        }
+        if (path === "/api/admin/user") {
+            const q = String(url.searchParams.get("u") || "");
+            if (!NAME_RE.test(q)) return J({ e: "bad" }, 400);
+            const u = this.one("SELECT name, warns, ban, banwhy, rating, w, l, d, created FROM users WHERE lname=?", q.toLowerCase());
+            if (!u) return J({ e: "nouser" }, 404);
+            const past = rows("SELECT ts, why, st, ctx FROM reports WHERE tgt=? ORDER BY ts DESC LIMIT 15", q.toLowerCase());
+            return J({ user: u, past, online: this.isOnline(q.toLowerCase()) });
+        }
+        // /api/admin/act
+        if (typeof body.u !== "string" || !NAME_RE.test(body.u)) return J({ e: "bad" }, 400);
+        const ln = body.u.toLowerCase();
+        if (!this.one("SELECT 1 AS x FROM users WHERE lname=?", ln)) return J({ e: "nouser" }, 404);
+        const text = this.cleanLine(body.text, 200);
+        const a = body.a;
+        const close = (st) => this.sql.exec("UPDATE reports SET st=? WHERE tgt=? AND st='open'", st, ln);
+        if (a === "warn") {
+            if (!text) return J({ e: "bad" }, 400);
+            this.sql.exec("UPDATE users SET warns=warns+1, notice=? WHERE lname=?", text, ln);
+            this.sendTo(ln, { k: "notice", text });
+            close("warn");
+        } else if (a === "ban") {
+            const days = Math.max(0, Math.min(3650, parseInt(body.days, 10) || 0));
+            const until = days > 0 ? t + days * 864e5 : -1;
+            this.sql.exec("UPDATE users SET ban=?, banwhy=? WHERE lname=?", until, text, ln);
+            this.sql.exec("DELETE FROM sessions WHERE lname=?", ln);
+            for (const s of [...(this.online.get(ln) || [])]) s.close();
+            close("ban");
+        } else if (a === "unban") {
+            this.sql.exec("UPDATE users SET ban=0, banwhy='' WHERE lname=?", ln);
+        } else if (a === "clearwarn") {
+            this.sql.exec("UPDATE users SET warns=0, notice='' WHERE lname=?", ln);
+        } else if (a === "dismiss") {
+            close("dismiss");
+        } else return J({ e: "bad" }, 400);
+        this.pushWithFriends(ln);
+        return J({ ok: 1 });
     }
 
     me(ln) {
@@ -170,7 +289,9 @@ export class App {
     async lookup(token) {
         if (typeof token !== "string" || token.length !== 64) return null;
         const r = this.one("SELECT lname, exp FROM sessions WHERE th=?", await sha256(token));
-        return r && r.exp > this.now() ? r.lname : null;
+        if (!r || r.exp <= this.now()) return null;
+        const b = this.one("SELECT ban FROM users WHERE lname=?", r.lname);
+        return b && !(b.ban === -1 || b.ban > this.now()) ? r.lname : null;
     }
     auth(req) { return this.lookup((req.headers.get("Authorization") || "").slice(7)); }
 
@@ -218,6 +339,8 @@ export class App {
             set.add(sock);
             sock.send(this.stateOf(ln));
             this.pushWithFriends(ln);
+            const nt = this.one("SELECT notice FROM users WHERE lname=?", ln);
+            if (nt && nt.notice) sock.send({ k: "notice", text: nt.notice });
             return;
         }
 
@@ -266,6 +389,29 @@ export class App {
             case "result":
                 this.onResult(sock, me, m);
                 return;
+            case "notice-ok":
+                this.sql.exec("UPDATE users SET notice='' WHERE lname=?", me);
+                return;
+            case "game": {            // «من توی بازی g هستم و حریفم فلانیه»
+                if (typeof m.g !== "string" || !GID_RE.test(m.g) || typeof m.opp !== "string" || !NAME_RE.test(m.opp)) return;
+                const t = this.now();
+                if (this.games.size > 2000) for (const [k, v] of this.games) if (t - v.t > 2 * 3600e3) this.games.delete(k);
+                if (this.games.size > 4000) this.games.clear();
+                let e = this.games.get(m.g);
+                if (!e) this.games.set(m.g, (e = { t, p: {} }));
+                if (Object.keys(e.p).length < 2 || e.p[me]) e.p[me] = m.opp.toLowerCase();
+                return;
+            }
+            case "peek": {            // پروفایل حریف (فقط اگه هر دو نفر هویتشون توی همون بازی تأیید شده باشه)
+                if (!other || !this.mutual(m.g, me, other.lname)) { sock.send({ k: "peek", u: typeof m.u === "string" ? m.u : "", ok: false }); return; }
+                const p = this.one("SELECT name, avatar, rating, w, l, d FROM users WHERE lname=?", other.lname);
+                let rel = "none";
+                if (this.one("SELECT 1 AS x FROM friends WHERE a=? AND b=?", me, other.lname)) rel = "friend";
+                else if (this.one("SELECT 1 AS x FROM requests WHERE f=? AND t=?", me, other.lname)) rel = "sent";
+                else if (this.one("SELECT 1 AS x FROM requests WHERE f=? AND t=?", other.lname, me)) rel = "incoming";
+                sock.send({ k: "peek", u: p.name, ok: true, p: { n: p.name, a: p.avatar, r: p.rating, w: p.w, l: p.l, d: p.d }, rel });
+                return;
+            }
         }
     }
 

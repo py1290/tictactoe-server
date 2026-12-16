@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>پنل مدیریت بازی دوز</title>
+<style>
+:root { --bg:#0b1020; --card:#131a33; --line:#26325c; --tx:#e8eeff; --mut:#93a3cf; --ok:#10b981; --warn:#f59e0b; --bad:#ef4444; --pri:#3b82f6; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--tx); font:15px/1.6 Vazirmatn, Tahoma, system-ui, sans-serif; padding:16px; }
+main { max-width: 760px; margin: 0 auto; }
+h1 { font-size: 20px; margin: 4px 0 14px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; margin-bottom:12px; }
+input, textarea, select { width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--line); background:#0d1430; color:var(--tx); font:inherit; }
+textarea { min-height: 64px; resize: vertical; }
+button { font:inherit; cursor:pointer; padding:8px 14px; border-radius:10px; border:1px solid var(--line); background:#1b2550; color:var(--tx); }
+button:hover { border-color: var(--pri); }
+button.warn { background: var(--warn); color:#1a1200; border-color: transparent; }
+button.bad { background: var(--bad); color:#fff; border-color: transparent; }
+button.ok { background: var(--ok); color:#00170e; border-color: transparent; }
+.row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.row > * { flex: 0 0 auto; }
+.grow { flex: 1 1 auto !important; }
+.mut { color: var(--mut); font-size: 13px; }
+.tag { display:inline-block; padding:1px 8px; border-radius:99px; font-size:12px; border:1px solid var(--line); margin-inline-end:4px; }
+.tag.red { color:#fecaca; border-color: var(--bad); } .tag.yel { color:#fde68a; border-color: var(--warn); } .tag.grn { color:#a7f3d0; border-color: var(--ok); }
+.rep { border-top:1px dashed var(--line); padding:8px 0; }
+.ctx { white-space: pre-wrap; background:#0d1430; border-radius:8px; padding:6px 10px; margin-top:4px; direction:auto; font-size:14px; }
+.hide { display:none !important; }
+#msg { position:sticky; top:8px; z-index:5; }
+</style>
+</head>
+<body>
+<main>
+<h1>پنل مدیریت بازی دوز</h1>
+<div id="msg" class="card hide"></div>
+
+<div id="login" class="card">
+  <p class="mut">کلید مدیر رو وارد کن (همونی که توی Railway با اسم ADMIN_KEY گذاشتی). کلید فقط توی همین تب باز نگه داشته میشه و روی هیچ جا ذخیره نمیشه.</p>
+  <div class="row"><input id="key" type="password" class="grow" autocomplete="off" placeholder="ADMIN_KEY"><button id="go" class="ok">ورود</button></div>
+</div>
+
+<div id="app" class="hide">
+  <div class="row" style="margin-bottom:12px">
+    <button id="reload">بروزرسانی</button>
+    <input id="q" class="grow" placeholder="جستجوی کاربر با نام انگلیسی" maxlength="16">
+    <button id="find">بررسی کاربر</button>
+    <button id="out">خروج</button>
+  </div>
+  <div id="user"></div>
+  <h2 style="font-size:17px">گزارش‌های باز</h2>
+  <div id="list"></div>
+  <h2 style="font-size:17px">کاربران مسدود</h2>
+  <div id="banned"></div>
+</div>
+</main>
+<script>
+(function () {
+  "use strict";
+  var API = "";   // این صفحه از خود سرور سرو میشه، پس آدرس‌ها نسبی‌ان
+  var key = "";
+  try { key = sessionStorage.getItem("ttt_admin") || ""; } catch (e) {}
+  var $ = function (id) { return document.getElementById(id); };
+  var WHY = { chat: "چت/استیکر", name: "اسم", cheat: "تقلب/اذیت", other: "دیگه" };
+  var DEFAULT_WARN = "لطفاً مودبانه چت کن و اسم مناسب داشته باش. تکرار این رفتار باعث مسدود شدن حساب میشه.";
+
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function say(t, bad) { var m = $("msg"); m.textContent = t; m.classList.remove("hide"); m.style.borderColor = bad ? "var(--bad)" : "var(--ok)"; clearTimeout(say.t); say.t = setTimeout(function () { m.classList.add("hide"); }, 4000); }
+  function call(path, body) {
+    return fetch(API + path, {
+      method: body ? "POST" : "GET",
+      headers: { "Content-Type": "application/json", "X-Admin-Key": key },
+      body: body ? JSON.stringify(body) : undefined
+    }).then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); });
+  }
+  function fmt(ts) { return new Date(ts).toLocaleString("fa-IR"); }
+  function banText(b, now) { return b === -1 ? "برای همیشه" : "تا " + fmt(b); }
+
+  function act(u, a, extra) {
+    var body = { u: u, a: a }; for (var k in extra) body[k] = extra[k];
+    return call("/api/admin/act", body).then(function (r) {
+      if (r.s === 200) { say("انجام شد"); load(); } else say("خطا: " + (r.j.e || r.s), true);
+    });
+  }
+
+  function card(g, now) {
+    var c = el("div", "card");
+    var top = el("div", "row");
+    top.appendChild(el("b", "grow", g.name));
+    top.appendChild(el("span", "tag " + (g.reps >= 3 ? "red" : "yel"), g.reps + " گزارش‌دهنده"));
+    if (g.warns) top.appendChild(el("span", "tag yel", g.warns + " هشدار قبلی"));
+    if (g.auto) top.appendChild(el("span", "tag", "هشدار خودکار داده شده"));
+    if (g.ban === -1 || g.ban > now) top.appendChild(el("span", "tag red", "مسدود"));
+    c.appendChild(top);
+    c.appendChild(el("div", "mut", "امتیاز " + (g.rating == null ? "—" : g.rating) + " · " + g.games + " بازی"));
+    g.list.forEach(function (r) {
+      var d = el("div", "rep");
+      d.appendChild(el("div", "mut", (WHY[r.why] || r.why) + " — از طرف " + r.rep + " — " + fmt(r.ts) + (r.ver ? " — هویت حریف تأیید شده" : " — تأیید نشده")));
+      if (r.ctx) d.appendChild(el("div", "ctx", r.ctx));
+      c.appendChild(d);
+    });
+    var box = el("div"); box.style.marginTop = "10px";
+    var txt = el("textarea"); txt.value = DEFAULT_WARN; txt.maxLength = 200; box.appendChild(txt);
+    var row = el("div", "row"); row.style.marginTop = "8px";
+    var b1 = el("button", "warn", "هشدار"); b1.onclick = function () { act(g.tgt, "warn", { text: txt.value }); };
+    var sel = el("select"); sel.style.width = "auto";
+    [["1", "۱ روز"], ["7", "۷ روز"], ["30", "۳۰ روز"], ["0", "دائمی"]].forEach(function (o) { var op = el("option", "", o[1]); op.value = o[0]; sel.appendChild(op); });
+    var b2 = el("button", "bad", "مسدود کن"); b2.onclick = function () { if (confirm("مسدود کردن " + g.name + "؟")) act(g.tgt, "ban", { days: parseInt(sel.value, 10), text: txt.value }); };
+    var b3 = el("button", "", "بی‌اثر (رد گزارش‌ها)"); b3.onclick = function () { act(g.tgt, "dismiss", {}); };
+    row.appendChild(b1); row.appendChild(sel); row.appendChild(b2); row.appendChild(b3);
+    box.appendChild(row); c.appendChild(box);
+    return c;
+  }
+
+  function load() {
+    call("/api/admin/reports").then(function (r) {
+      if (r.s === 401) { logout(); say("کلید اشتباهه", true); return; }
+      if (r.s === 429) { say("تعداد تلاش زیاد بود. چند دقیقه صبر کن.", true); return; }
+      if (r.s !== 200) { say("خطا: " + (r.j.e || r.s), true); return; }
+      $("login").classList.add("hide"); $("app").classList.remove("hide");
+      var list = $("list"); list.textContent = "";
+      if (!r.j.reports.length) list.appendChild(el("p", "mut", "گزارش بازی وجود نداره."));
+      r.j.reports.forEach(function (g) { list.appendChild(card(g, r.j.now)); });
+      var bn = $("banned"); bn.textContent = "";
+      if (!r.j.banned.length) bn.appendChild(el("p", "mut", "کسی مسدود نیست."));
+      r.j.banned.forEach(function (u) {
+        var c = el("div", "card row");
+        c.appendChild(el("b", "grow", u.name));
+        c.appendChild(el("span", "mut", banText(u.ban) + (u.banwhy ? " — " + u.banwhy : "")));
+        var b = el("button", "ok", "رفع مسدودی"); b.onclick = function () { act(u.name, "unban", {}); };
+        c.appendChild(b); bn.appendChild(c);
+      });
+    }).catch(function () { say("به سرور وصل نشد", true); });
+  }
+  function showUser() {
+    var q = ($("q").value || "").trim(); if (!q) return;
+    call("/api/admin/user?u=" + encodeURIComponent(q)).then(function (r) {
+      var box = $("user"); box.textContent = "";
+      if (r.s !== 200) { say("کاربر پیدا نشد", true); return; }
+      var u = r.j.user, c = el("div", "card");
+      c.appendChild(el("b", "", u.name + (r.j.online ? " (آنلاین)" : "")));
+      c.appendChild(el("div", "mut", "امتیاز " + u.rating + " · " + (u.w + u.l + u.d) + " بازی · " + u.warns + " هشدار" + ((u.ban === -1 || u.ban > Date.now()) ? " · مسدود " + banText(u.ban) : "")));
+      r.j.past.forEach(function (p) { c.appendChild(el("div", "rep mut", fmt(p.ts) + " — " + (WHY[p.why] || p.why) + " — " + p.st + (p.ctx ? " — " + p.ctx.replace(/\n/g, " | ") : ""))); });
+      var row = el("div", "row"); row.style.marginTop = "8px";
+      var w = el("button", "warn", "هشدار"); w.onclick = function () { var t = prompt("متن هشدار:", DEFAULT_WARN); if (t) act(u.name, "warn", { text: t }); };
+      var b = el("button", "bad", "مسدود دائمی"); b.onclick = function () { if (confirm("مسدود دائمی " + u.name + "؟")) act(u.name, "ban", { days: 0, text: prompt("دلیل:", "") || "" }); };
+      var ub = el("button", "ok", "رفع مسدودی"); ub.onclick = function () { act(u.name, "unban", {}); };
+      var cw = el("button", "", "پاک کردن هشدارها"); cw.onclick = function () { act(u.name, "clearwarn", {}); };
+      [w, b, ub, cw].forEach(function (x) { row.appendChild(x); }); c.appendChild(row);
+      box.appendChild(c);
+    });
+  }
+  function logout() { key = ""; try { sessionStorage.removeItem("ttt_admin"); } catch (e) {} $("app").classList.add("hide"); $("login").classList.remove("hide"); $("key").value = ""; }
+
+  $("go").onclick = function () { key = $("key").value.trim(); if (!key) return; try { sessionStorage.setItem("ttt_admin", key); } catch (e) {} load(); };
+  $("key").addEventListener("keydown", function (e) { if (e.key === "Enter") $("go").click(); });
+  $("reload").onclick = load; $("find").onclick = showUser; $("out").onclick = logout;
+  $("q").addEventListener("keydown", function (e) { if (e.key === "Enter") showUser(); });
+  if (key) load();
+})();
+</script>
+</body>
+</html>
