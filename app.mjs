@@ -34,16 +34,20 @@ export class App {
         this.online = new Map();      // نام (کوچیک) -> مجموعه‌ی اتصال‌ها
         this.pending = new Map();     // گزارش نتیجه‌ی بازی‌ها تا تأیید طرف مقابل
         this.hits = new Map();        // محدودیت تعداد درخواست
+        this.done = new Map();        // نتیجه‌هایی که قبلاً حساب شدن (جلوگیری از حساب دوباره)
+        this.claims = new Map();      // ادعای «حریفم رفت» تا تأیید یا انقضا
+        this.ipSecret = String(opts.ipSecret || opts.adminKey || "ttt");
         for (const q of [
             `CREATE TABLE IF NOT EXISTS users (lname TEXT PRIMARY KEY, name TEXT, salt TEXT, hash TEXT, avatar INTEGER DEFAULT 0, w INTEGER DEFAULT 0, l INTEGER DEFAULT 0, d INTEGER DEFAULT 0, rating INTEGER DEFAULT 1000, created INTEGER)`,
             `CREATE TABLE IF NOT EXISTS sessions (th TEXT PRIMARY KEY, lname TEXT, exp INTEGER)`,
             `CREATE TABLE IF NOT EXISTS friends (a TEXT, b TEXT, PRIMARY KEY (a, b))`,
             `CREATE TABLE IF NOT EXISTS requests (f TEXT, t TEXT, PRIMARY KEY (f, t))`,
             `CREATE TABLE IF NOT EXISTS pairs (k TEXT PRIMARY KEY, n INTEGER)`,
+            `CREATE TABLE IF NOT EXISTS actions (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, act TEXT, tgt TEXT, info TEXT)`,
             `CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, rep TEXT, tgt TEXT, why TEXT, ctx TEXT, ver INTEGER DEFAULT 0, st TEXT DEFAULT 'open')`,
         ]) this.sql.exec(q);
         // ستون‌های جدید (برای دیتابیس‌های قدیمی؛ اگه از قبل باشن خطا رو نادیده می‌گیریم)
-        for (const c of ["warns INTEGER DEFAULT 0", "ban INTEGER DEFAULT 0", "banwhy TEXT DEFAULT ''", "notice TEXT DEFAULT ''", "autow INTEGER DEFAULT 0"]) {
+        for (const c of ["warns INTEGER DEFAULT 0", "ban INTEGER DEFAULT 0", "banwhy TEXT DEFAULT ''", "notice TEXT DEFAULT ''", "autow INTEGER DEFAULT 0", "seen INTEGER DEFAULT 0", "iph TEXT DEFAULT ''"]) {
             try { this.sql.exec("ALTER TABLE users ADD COLUMN " + c); } catch (e) {}
         }
     }
@@ -104,6 +108,7 @@ export class App {
                 if (this.one("SELECT 1 AS x FROM users WHERE lname=?", ln)) return J({ e: "taken" }, 409);
                 const salt = rand(16);
                 this.sql.exec("INSERT INTO users (lname,name,salt,hash,created) VALUES (?,?,?,?,?)", ln, u, salt, await sha256(salt + k), this.now());
+                this.sql.exec("UPDATE users SET iph=?, seen=? WHERE lname=?", (await sha256(String(ip) + this.ipSecret)).slice(0, 12), this.now(), ln);
                 return J({ token: await this.newSession(ln), me: this.me(ln) });
             }
             case "/api/login": {
@@ -169,6 +174,12 @@ export class App {
             case "/api/admin/reports":
             case "/api/admin/act":
             case "/api/admin/user":
+            case "/api/admin/stats":
+            case "/api/admin/users":
+            case "/api/admin/actions":
+            case "/api/admin/ips":
+            case "/api/admin/backup":
+            case "/api/admin/broadcast":
                 return this.handleAdmin(req, path, body, ip, J);
         }
         return J({ e: "nf" }, 404);
@@ -238,6 +249,46 @@ export class App {
             const banned = rows("SELECT name, ban, banwhy FROM users WHERE ban=-1 OR ban>? ORDER BY name", t);
             return J({ reports: out, banned, now: t });
         }
+        if (path === "/api/admin/stats") {
+            const day = t - 864e5;
+            const c = (q, ...a) => this.one(q, ...a).c;
+            let online = 0;
+            for (const [, set] of this.online) if (set.size) online++;
+            return J({
+                users: c("SELECT COUNT(*) AS c FROM users"), online,
+                signups: c("SELECT COUNT(*) AS c FROM users WHERE created>?", day),
+                games: c("SELECT COALESCE(SUM(n),0) AS c FROM pairs WHERE k LIKE ?", "%|" + Math.floor(t / 864e5)),
+                reports: c("SELECT COUNT(*) AS c FROM reports WHERE st='open'"),
+                bans: c("SELECT COUNT(*) AS c FROM users WHERE ban=-1 OR ban>?", t),
+            });
+        }
+        if (path === "/api/admin/users") {
+            const q = String(url.searchParams.get("q") || "").toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 16);
+            const rs = rows("SELECT name, lname, rating, w, l, d, created, warns, ban, seen, iph FROM users WHERE lname LIKE ? ORDER BY created DESC LIMIT 100", "%" + q + "%");
+            return J({ users: rs.map((u) => ({ name: u.name, rating: u.rating, games: u.w + u.l + u.d, created: u.created, warns: u.warns, ban: u.ban, seen: this.isOnline(u.lname) ? t : u.seen, on: this.isOnline(u.lname) })), now: t });
+        }
+        if (path === "/api/admin/actions") {
+            return J({ actions: rows("SELECT ts, act, tgt, info FROM actions ORDER BY id DESC LIMIT 200") });
+        }
+        if (path === "/api/admin/ips") {
+            // حساب‌هایی که با یه IP (هش‌شده) ساخته شدن؛ ممکنه اینترنت اشتراکی/موبایل باشه و بی‌گناه
+            const g = rows("SELECT iph, COUNT(*) AS n FROM users WHERE iph!='' GROUP BY iph HAVING n>1 ORDER BY n DESC LIMIT 50");
+            return J({ groups: g.map((x) => ({ n: x.n, names: rows("SELECT name FROM users WHERE iph=? LIMIT 20", x.iph).map((r) => r.name) })) });
+        }
+        if (path === "/api/admin/backup") {
+            const dump = {};
+            for (const tb of ["users", "friends", "requests", "pairs", "reports", "actions"]) dump[tb] = rows("SELECT * FROM " + tb);
+            for (const u of dump.users) { delete u.salt; delete u.hash; }   // رمزها توی بکاپ نیست
+            return J({ at: t, ...dump });
+        }
+        if (path === "/api/admin/broadcast") {
+            const text = this.cleanLine(body.text, 200);
+            if (!text) return J({ e: "bad" }, 400);
+            let n = 0;
+            for (const [, set] of this.online) for (const s of set) { s.send({ k: "announce", text }); n++; }
+            this.log("broadcast", "", text);
+            return J({ ok: 1, n });
+        }
         if (path === "/api/admin/user") {
             const q = String(url.searchParams.get("u") || "");
             if (!NAME_RE.test(q)) return J({ e: "bad" }, 400);
@@ -271,9 +322,26 @@ export class App {
             this.sql.exec("UPDATE users SET warns=0, notice='' WHERE lname=?", ln);
         } else if (a === "dismiss") {
             close("dismiss");
+        } else if (a === "reset") {
+            this.sql.exec("UPDATE users SET rating=1000, w=0, l=0, d=0 WHERE lname=?", ln);
+        } else if (a === "delete") {
+            const friends = this.all("SELECT b FROM friends WHERE a=?", ln).map((r) => r.b);
+            for (const q of ["DELETE FROM users WHERE lname=?", "DELETE FROM sessions WHERE lname=?", "DELETE FROM friends WHERE a=? OR b=?", "DELETE FROM requests WHERE f=? OR t=?"]) {
+                this.sql.exec(q, ...(q.includes("OR") ? [ln, ln] : [ln]));
+            }
+            for (const s of [...(this.online.get(ln) || [])]) s.close();
+            friends.forEach((f) => this.pushState(f));
+            this.log(a, ln, text);
+            return J({ ok: 1 });
         } else return J({ e: "bad" }, 400);
+        this.log(a, ln, text);
         this.pushWithFriends(ln);
         return J({ ok: 1 });
+    }
+
+    log(act, tgt, info) {
+        this.sql.exec("INSERT INTO actions (ts,act,tgt,info) VALUES (?,?,?,?)", this.now(), act, tgt || "", String(info || "").slice(0, 200));
+        this.sql.exec("DELETE FROM actions WHERE ts<?", this.now() - 180 * 864e5);
     }
 
     me(ln) {
@@ -402,6 +470,10 @@ export class App {
                 if (Object.keys(e.p).length < 2 || e.p[me]) e.p[me] = m.opp.toLowerCase();
                 return;
             }
+            case "leave": this.onLeave(me, m); return;
+            case "forfeit-claim": this.onClaim(me, m); return;
+            case "still-here": this.onStill(me, m); return;
+            case "left": this.onLeft(me, m); return;
             case "peek": {            // پروفایل حریف (فقط اگه هر دو نفر هویتشون توی همون بازی تأیید شده باشه)
                 if (!other || !this.mutual(m.g, me, other.lname)) { sock.send({ k: "peek", u: typeof m.u === "string" ? m.u : "", ok: false }); return; }
                 const p = this.one("SELECT name, avatar, rating, w, l, d FROM users WHERE lname=?", other.lname);
@@ -446,30 +518,79 @@ export class App {
         this.pending.delete(key + "|" + opp);
         if (!ok) return;
 
+        this.applyResult(me, opp, mine.res, key, 0);
+    }
+
+    // اعمال نتیجه روی امتیاز. resA: نتیجه‌ی بازیکن a (win/loss/draw). forfeit=1 یعنی ترک بازی
+    applyResult(me, opp, resA, key, forfeit) {
+        const t = this.now();
+        if (this.done.has(key)) return false;
+        for (const [k, v] of this.done) if (t - v > 3600e3) this.done.delete(k);
         const day = Math.floor(t / 864e5);
         const pk = [me, opp].sort().join("|") + "|" + day;
         const pr = this.one("SELECT n FROM pairs WHERE k=?", pk);
         if (pr && pr.n >= RATED_PER_PAIR_PER_DAY) {
             this.sendTo(me, { k: "err", c: "capped" }); this.sendTo(opp, { k: "err", c: "capped" });
-            return;
+            return false;
         }
+        this.done.set(key, t);
         this.sql.exec("INSERT INTO pairs (k,n) VALUES (?,1) ON CONFLICT(k) DO UPDATE SET n=n+1", pk);
         this.sql.exec("DELETE FROM pairs WHERE k NOT LIKE ?", "%|" + day);
 
         const A = this.me(me), B = this.me(opp);
-        const sa = mine.res === "win" ? 1 : mine.res === "draw" ? 0.5 : 0;
+        if (!A || !B) return false;
+        const sa = resA === "win" ? 1 : resA === "draw" ? 0.5 : 0;
         const ea = 1 / (1 + Math.pow(10, (B.rating - A.rating) / 400));
         const da = Math.round(K * (sa - ea));
+        const inv = resA === "win" ? "loss" : resA === "loss" ? "win" : "draw";
         const col = (res) => (res === "win" ? "w" : res === "loss" ? "l" : "d");
-        this.sql.exec(`UPDATE users SET rating=MAX(100, rating+?), ${col(mine.res)}=${col(mine.res)}+1 WHERE lname=?`, da, me);
-        this.sql.exec(`UPDATE users SET rating=MAX(100, rating+?), ${col(theirs.res)}=${col(theirs.res)}+1 WHERE lname=?`, -da, opp);
-        this.sendTo(me, { k: "result-applied", d: da });
-        this.sendTo(opp, { k: "result-applied", d: -da });
+        this.sql.exec(`UPDATE users SET rating=MAX(100, rating+?), ${col(resA)}=${col(resA)}+1 WHERE lname=?`, da, me);
+        this.sql.exec(`UPDATE users SET rating=MAX(100, rating+?), ${col(inv)}=${col(inv)}+1 WHERE lname=?`, -da, opp);
+        this.sendTo(me, forfeit ? { k: "result-applied", d: da, f: 1 } : { k: "result-applied", d: da });
+        this.sendTo(opp, forfeit ? { k: "result-applied", d: -da, f: 1 } : { k: "result-applied", d: -da });
         this.pushWithFriends(me); this.pushWithFriends(opp);
+        return true;
+    }
+
+    // ترک بازی: leaver می‌بازه، مقابلش می‌بره. key مثل "gid-round"
+    forfeit(leaver, winner, key) {
+        this.claims.delete(key);
+        this.applyResult(winner, leaver, "win", key, 1);
+    }
+    baseGame(key) { return String(key).replace(/-\d{1,3}$/, ""); }
+
+    onLeave(me, m) {
+        if (typeof m.g !== "string" || !GID_RE.test(m.g) || typeof m.opp !== "string" || !NAME_RE.test(m.opp)) return;
+        const opp = m.opp.toLowerCase();
+        if (opp === me || !this.mutual(this.baseGame(m.g), me, opp)) return;
+        this.forfeit(me, opp, m.g);
+    }
+    onClaim(me, m) {
+        if (typeof m.g !== "string" || !GID_RE.test(m.g) || typeof m.opp !== "string" || !NAME_RE.test(m.opp)) return;
+        const opp = m.opp.toLowerCase();
+        if (opp === me || !this.mutual(this.baseGame(m.g), me, opp) || this.done.has(m.g)) return;
+        const t = this.now();
+        const other = this.claims.get(m.g);
+        if (other && other.by === opp) { this.claims.delete(m.g); return; }   // هر دو ادعا کردن: هیچ‌کس برنده نیست
+        if (other) return;
+        const c = { by: me, opp, t };
+        this.claims.set(m.g, c);
+        this.sendTo(opp, { k: "forfeit-check", g: m.g });
+        const tm = setTimeout(() => { if (this.claims.get(m.g) === c) this.forfeit(opp, me, m.g); }, 8000);
+        if (tm.unref) tm.unref();
+    }
+    onStill(me, m) {
+        const c = typeof m.g === "string" ? this.claims.get(m.g) : null;
+        if (c && c.opp === me) this.claims.delete(m.g);
+    }
+    onLeft(me, m) {
+        const c = typeof m.g === "string" ? this.claims.get(m.g) : null;
+        if (c && c.opp === me) this.forfeit(me, c.by, m.g);
     }
 
     onClose(sock) {
         if (!sock.user) return;
+        this.sql.exec("UPDATE users SET seen=? WHERE lname=?", this.now(), sock.user);
         const set = this.online.get(sock.user);
         if (set) { set.delete(sock); if (!set.size) this.online.delete(sock.user); }
         if (!this.isOnline(sock.user)) for (const f of this.all("SELECT b FROM friends WHERE a=?", sock.user)) this.pushState(f.b);

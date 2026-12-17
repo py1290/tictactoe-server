@@ -48,11 +48,25 @@ button.ok { background: var(--ok); color:#00170e; border-color: transparent; }
     <button id="find">بررسی کاربر</button>
     <button id="out">خروج</button>
   </div>
+  <div id="stats" class="row" style="margin-bottom:12px"></div>
+  <div class="card">
+    <div class="mut">اعلان به همه‌ی بازیکن‌های آنلاینِ واردشده (ذخیره نمیشه)</div>
+    <div class="row" style="margin-top:6px"><input id="bc" class="grow" maxlength="200" placeholder="متن اعلان"><button id="bcgo" class="warn">ارسال</button></div>
+  </div>
   <div id="user"></div>
   <h2 style="font-size:17px">گزارش‌های باز</h2>
   <div id="list"></div>
   <h2 style="font-size:17px">کاربران مسدود</h2>
   <div id="banned"></div>
+  <h2 style="font-size:17px">همه‌ی کاربران</h2>
+  <div class="row" style="margin-bottom:8px"><input id="uq" class="grow" placeholder="فیلتر با نام" maxlength="16"><button id="uf">جستجو</button></div>
+  <div id="users"></div>
+  <h2 style="font-size:17px">حساب‌های مشکوک (IP مشترک هنگام ثبت‌نام)</h2>
+  <p class="mut">ممکنه اینترنت موبایل یا مودم مشترک باشه و کاربرها بی‌گناه باشن؛ فقط برای بررسیه، نه مسدودسازی خودکار.</p>
+  <div id="ips"></div>
+  <h2 style="font-size:17px">تاریخچه‌ی اقدام‌ها</h2>
+  <div id="acts"></div>
+  <div class="row" style="margin-top:14px"><button id="bk">دانلود بکاپ (JSON)</button></div>
 </div>
 </main>
 <script>
@@ -118,7 +132,7 @@ button.ok { background: var(--ok); color:#00170e; border-color: transparent; }
       if (r.s === 401) { logout(); say("کلید اشتباهه", true); return; }
       if (r.s === 429) { say("تعداد تلاش زیاد بود. چند دقیقه صبر کن.", true); return; }
       if (r.s !== 200) { say("خطا: " + (r.j.e || r.s), true); return; }
-      $("login").classList.add("hide"); $("app").classList.remove("hide");
+      $("login").classList.add("hide"); $("app").classList.remove("hide"); extra();
       var list = $("list"); list.textContent = "";
       if (!r.j.reports.length) list.appendChild(el("p", "mut", "گزارش بازی وجود نداره."));
       r.j.reports.forEach(function (g) { list.appendChild(card(g, r.j.now)); });
@@ -132,6 +146,37 @@ button.ok { background: var(--ok); color:#00170e; border-color: transparent; }
         c.appendChild(b); bn.appendChild(c);
       });
     }).catch(function () { say("به سرور وصل نشد", true); });
+  }
+  function extra() {
+    call("/api/admin/stats").then(function (r) {
+      if (r.s !== 200) return; var st = $("stats"); st.textContent = ""; var j = r.j;
+      [["کاربران", j.users], ["آنلاین", j.online], ["بازی امروز", j.games], ["ثبت‌نام ۲۴ساعت", j.signups], ["گزارش باز", j.reports], ["مسدود", j.bans]].forEach(function (x) {
+        var c = el("div", "card"); c.style.margin = "0"; c.style.minWidth = "100px"; c.appendChild(el("div", "mut", x[0])); c.appendChild(el("b", "", String(x[1]))); st.appendChild(c);
+      });
+    });
+    call("/api/admin/users?q=" + encodeURIComponent(($("uq").value || "").trim())).then(function (r) {
+      if (r.s !== 200) return; var b = $("users"); b.textContent = "";
+      r.j.users.forEach(function (u) {
+        var c = el("div", "card row"); c.style.cursor = "pointer";
+        c.appendChild(el("b", "grow", u.name + (u.on ? " 🟢" : "")));
+        c.appendChild(el("span", "mut", u.rating + " · " + u.games + " بازی · ساخته " + fmt(u.created) + " · آخرین حضور " + (u.seen ? fmt(u.seen) : "—")));
+        if (u.warns) c.appendChild(el("span", "tag yel", u.warns + " هشدار"));
+        if (u.ban === -1 || u.ban > r.j.now) c.appendChild(el("span", "tag red", "مسدود"));
+        c.onclick = function () { $("q").value = u.name; showUser(); window.scrollTo(0, 0); };
+        b.appendChild(c);
+      });
+    });
+    call("/api/admin/ips").then(function (r) {
+      if (r.s !== 200) return; var b = $("ips"); b.textContent = "";
+      if (!r.j.groups.length) b.appendChild(el("p", "mut", "موردی نیست."));
+      r.j.groups.forEach(function (g) { var c = el("div", "card"); c.appendChild(el("b", "", g.n + " حساب: ")); c.appendChild(el("span", "", g.names.join("، "))); b.appendChild(c); });
+    });
+    var AN = { warn: "هشدار", ban: "مسدود", unban: "رفع مسدودی", clearwarn: "پاک کردن هشدار", dismiss: "رد گزارش", reset: "ریست امتیاز", delete: "حذف حساب", broadcast: "اعلان" };
+    call("/api/admin/actions").then(function (r) {
+      if (r.s !== 200) return; var b = $("acts"); b.textContent = "";
+      if (!r.j.actions.length) b.appendChild(el("p", "mut", "هنوز اقدامی ثبت نشده."));
+      r.j.actions.forEach(function (a) { b.appendChild(el("div", "rep mut", fmt(a.ts) + " — " + (AN[a.act] || a.act) + (a.tgt ? " — " + a.tgt : "") + (a.info ? " — " + a.info : ""))); });
+    });
   }
   function showUser() {
     var q = ($("q").value || "").trim(); if (!q) return;
@@ -147,7 +192,9 @@ button.ok { background: var(--ok); color:#00170e; border-color: transparent; }
       var b = el("button", "bad", "مسدود دائمی"); b.onclick = function () { if (confirm("مسدود دائمی " + u.name + "؟")) act(u.name, "ban", { days: 0, text: prompt("دلیل:", "") || "" }); };
       var ub = el("button", "ok", "رفع مسدودی"); ub.onclick = function () { act(u.name, "unban", {}); };
       var cw = el("button", "", "پاک کردن هشدارها"); cw.onclick = function () { act(u.name, "clearwarn", {}); };
-      [w, b, ub, cw].forEach(function (x) { row.appendChild(x); }); c.appendChild(row);
+      var rs = el("button", "", "ریست امتیاز"); rs.onclick = function () { if (confirm("امتیاز و آمار " + u.name + " صفر بشه؟")) act(u.name, "reset", {}); };
+      var dl = el("button", "bad", "حذف حساب"); dl.onclick = function () { if (confirm("حساب " + u.name + " برای همیشه پاک بشه؟") && prompt("برای تأیید اسم کاربر رو تایپ کن") === u.name) { act(u.name, "delete", {}); $("user").textContent = ""; } };
+      [w, b, ub, cw, rs, dl].forEach(function (x) { row.appendChild(x); }); c.appendChild(row);
       box.appendChild(c);
     });
   }
@@ -155,6 +202,9 @@ button.ok { background: var(--ok); color:#00170e; border-color: transparent; }
 
   $("go").onclick = function () { key = $("key").value.trim(); if (!key) return; try { sessionStorage.setItem("ttt_admin", key); } catch (e) {} load(); };
   $("key").addEventListener("keydown", function (e) { if (e.key === "Enter") $("go").click(); });
+  $("uf").onclick = extra;
+  $("bcgo").onclick = function () { var t = $("bc").value.trim(); if (!t || !confirm("این اعلان برای همه‌ی آنلاین‌ها ارسال بشه؟")) return; call("/api/admin/broadcast", { text: t }).then(function (r) { if (r.s === 200) { say("برای " + r.j.n + " اتصال ارسال شد"); $("bc").value = ""; extra(); } else say("خطا", true); }); };
+  $("bk").onclick = function () { call("/api/admin/backup").then(function (r) { if (r.s !== 200) { say("خطا", true); return; } var a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(r.j)], { type: "application/json" })); a.download = "ttt-backup-" + new Date().toISOString().slice(0, 10) + ".json"; a.click(); }); };
   $("reload").onclick = load; $("find").onclick = showUser; $("out").onclick = logout;
   $("q").addEventListener("keydown", function (e) { if (e.key === "Enter") showUser(); });
   if (key) load();
