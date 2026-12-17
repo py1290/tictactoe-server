@@ -67,7 +67,7 @@ const srv = http.createServer(async (q, r) => {
         });
         const res = await app.handleHttp(req);
         r.writeHead(res.status, Object.fromEntries(res.headers));
-        r.end(await res.text());
+        r.end(Buffer.from(await res.arrayBuffer()));
     } catch (e) {
         console.error(e);
         try { r.writeHead(500); r.end("error"); } catch (_) {}
