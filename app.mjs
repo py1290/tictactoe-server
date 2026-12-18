@@ -47,7 +47,7 @@ export class App {
             `CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, rep TEXT, tgt TEXT, why TEXT, ctx TEXT, ver INTEGER DEFAULT 0, st TEXT DEFAULT 'open')`,
         ]) this.sql.exec(q);
         // ستون‌های جدید (برای دیتابیس‌های قدیمی؛ اگه از قبل باشن خطا رو نادیده می‌گیریم)
-        for (const c of ["warns INTEGER DEFAULT 0", "ban INTEGER DEFAULT 0", "banwhy TEXT DEFAULT ''", "notice TEXT DEFAULT ''", "autow INTEGER DEFAULT 0", "seen INTEGER DEFAULT 0", "iph TEXT DEFAULT ''", "photo TEXT DEFAULT ''", "phv INTEGER DEFAULT 0"]) {
+        for (const c of ["warns INTEGER DEFAULT 0", "ban INTEGER DEFAULT 0", "banwhy TEXT DEFAULT ''", "notice TEXT DEFAULT ''", "autow INTEGER DEFAULT 0", "seen INTEGER DEFAULT 0", "iph TEXT DEFAULT ''", "photo TEXT DEFAULT ''", "phv INTEGER DEFAULT 0", "skj TEXT DEFAULT ''"]) {
             try { this.sql.exec("ALTER TABLE users ADD COLUMN " + c); } catch (e) {}
         }
     }
@@ -106,6 +106,20 @@ export class App {
         }
 
         switch (path) {
+            case "/api/skins": {
+                const ln = await this.auth(req);
+                if (!ln) return J({ e: "auth" }, 401);
+                if (this.limited("sk:" + ln, 60, 3600e3)) return J({ e: "rate" }, 429);
+                let o;
+                try { o = JSON.parse(String(body.d || "")); } catch { return J({ e: "bad" }, 400); }
+                const ids = ["neon", "ice", "fire", "violet", "jade", "rose"];
+                const own = Array.isArray(o.o) ? [...new Set(o.o.filter((x) => ids.includes(x)))] : [];
+                if (!own.includes("neon")) own.unshift("neon");
+                const g = Math.max(0, Math.min(99999, parseInt(o.g, 10) || 0));
+                const e = own.includes(o.e) ? o.e : "neon";
+                this.sql.exec("UPDATE users SET skj=? WHERE lname=?", JSON.stringify({ g, o: own, e }), ln);
+                return J({ me: this.me(ln) });
+            }
             case "/api/photo": {
                 const ln = await this.auth(req);
                 if (!ln) return J({ e: "auth" }, 401);
@@ -372,8 +386,8 @@ export class App {
     }
 
     me(ln) {
-        const r = this.one("SELECT name, avatar, phv, rating, w, l, d FROM users WHERE lname=?", ln);
-        return r && { name: r.name, avatar: r.avatar, ph: r.phv, rating: r.rating, w: r.w, l: r.l, d: r.d };
+        const r = this.one("SELECT name, avatar, phv, skj, rating, w, l, d FROM users WHERE lname=?", ln);
+        return r && { name: r.name, avatar: r.avatar, ph: r.phv, sk: r.skj, rating: r.rating, w: r.w, l: r.l, d: r.d };
     }
     async newSession(ln) {
         const t = rand(32);
