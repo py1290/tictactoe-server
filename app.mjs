@@ -6,6 +6,7 @@ const KEY_RE = /^[0-9a-f]{64}$/;
 const ROOM_RE = /^[A-Z0-9]{5}$/;
 const GID_RE = /^[A-Za-z0-9-]{6,40}$/;
 const SESSION_DAYS = 30;
+const PHOTO_MIN_GAMES = 3;           // عکس پروفایل بعد از این تعداد بازی برای بقیه دیده می‌شه
 const AVATARS = 17;
 const MAX_FRIENDS = 50;
 const MAX_OUT = 30;
@@ -44,10 +45,11 @@ export class App {
             `CREATE TABLE IF NOT EXISTS requests (f TEXT, t TEXT, PRIMARY KEY (f, t))`,
             `CREATE TABLE IF NOT EXISTS pairs (k TEXT PRIMARY KEY, n INTEGER)`,
             `CREATE TABLE IF NOT EXISTS actions (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, act TEXT, tgt TEXT, info TEXT)`,
+            `CREATE TABLE IF NOT EXISTS badphotos (h TEXT PRIMARY KEY, ts INTEGER)`,
             `CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, rep TEXT, tgt TEXT, why TEXT, ctx TEXT, ver INTEGER DEFAULT 0, st TEXT DEFAULT 'open')`,
         ]) this.sql.exec(q);
         // ستون‌های جدید (برای دیتابیس‌های قدیمی؛ اگه از قبل باشن خطا رو نادیده می‌گیریم)
-        for (const c of ["warns INTEGER DEFAULT 0", "ban INTEGER DEFAULT 0", "banwhy TEXT DEFAULT ''", "notice TEXT DEFAULT ''", "autow INTEGER DEFAULT 0", "seen INTEGER DEFAULT 0", "iph TEXT DEFAULT ''", "photo TEXT DEFAULT ''", "phv INTEGER DEFAULT 0", "skj TEXT DEFAULT ''"]) {
+        for (const c of ["warns INTEGER DEFAULT 0", "ban INTEGER DEFAULT 0", "banwhy TEXT DEFAULT ''", "notice TEXT DEFAULT ''", "autow INTEGER DEFAULT 0", "seen INTEGER DEFAULT 0", "iph TEXT DEFAULT ''", "photo TEXT DEFAULT ''", "phv INTEGER DEFAULT 0", "skj TEXT DEFAULT ''", "phh TEXT DEFAULT ''", "phbad INTEGER DEFAULT 0", "phlock INTEGER DEFAULT 0", "phhid INTEGER DEFAULT 0"]) {
             try { this.sql.exec("ALTER TABLE users ADD COLUMN " + c); } catch (e) {}
         }
     }
@@ -100,8 +102,8 @@ export class App {
 
         if (req.method === "GET" && path.startsWith("/api/photo/")) {
             const nm = decodeURIComponent(path.slice(11)).toLowerCase();
-            const r = NAME_RE.test(nm) ? this.one("SELECT photo, ban FROM users WHERE lname=?", nm) : null;
-            if (!r || !r.photo || r.ban === -1 || r.ban > this.now()) return new Response("", { status: 404 });
+            const r = NAME_RE.test(nm) ? this.one("SELECT photo, ban, phhid, w+l+d AS g FROM users WHERE lname=?", nm) : null;
+            if (!r || !r.photo || r.phhid || r.g < PHOTO_MIN_GAMES || r.ban === -1 || r.ban > this.now()) return new Response("", { status: 404 });
             return new Response(Buffer.from(r.photo, "base64"), { headers: { "Content-Type": "image/jpeg", "Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "cross-origin", "Content-Security-Policy": "default-src 'none'" } });
         }
 
@@ -125,15 +127,25 @@ export class App {
                 if (!ln) return J({ e: "auth" }, 401);
                 if (this.limited("ph:" + ln, 8, 3600e3)) return J({ e: "rate" }, 429);
                 const d = body.d;
-                if (d === "") this.sql.exec("UPDATE users SET photo='', phv=phv+1 WHERE lname=?", ln);
+                const u = this.one("SELECT phlock, phbad, w+l+d AS g FROM users WHERE lname=?", ln);
+                if (d === "") this.sql.exec("UPDATE users SET photo='', phh='', phhid=0, phv=phv+1 WHERE lname=?", ln);
                 else {
+                    if (u.phlock > this.now()) return J({ e: "photolock", until: u.phlock }, 403);
+                    if (this.limited("phd:" + ln, 3, 864e5)) return J({ e: "photolimit" }, 429);       // حداکثر ۳ تعویض در روز
                     if (typeof d !== "string" || d.length < 100 || d.length > 12000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(d)) return J({ e: "bad" }, 400);
                     const buf = Buffer.from(d, "base64");
                     if (!(buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff)) return J({ e: "bad" }, 400);   // فقط JPEG
-                    this.sql.exec("UPDATE users SET photo=?, phv=phv+1 WHERE lname=?", d, ln);
+                    const h = await sha256(d);
+                    if (this.one("SELECT 1 AS x FROM badphotos WHERE h=?", h)) {                         // قبلاً توسط ادمین حذف شده
+                        const n = (u.phbad || 0) + 1;
+                        this.sql.exec("UPDATE users SET phbad=?, phlock=? WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
+                        this.log("photo-blocked", ln, "strike " + n);
+                        return J({ e: "photobad" }, 400);
+                    }
+                    this.sql.exec("UPDATE users SET photo=?, phh=?, phhid=0, phv=phv+1 WHERE lname=?", d, h, ln);
                 }
                 this.pushWithFriends(ln);
-                return J({ me: this.me(ln) });
+                return J({ me: this.me(ln), wait: d !== "" && u.g < PHOTO_MIN_GAMES ? PHOTO_MIN_GAMES : 0 });
             }
             case "/api/signup": {
                 if (this.limited("su:" + ip, 10, 3600e3)) return J({ e: "rate" }, 429);
@@ -255,6 +267,15 @@ export class App {
             this.sql.exec("UPDATE users SET notice='auto', autow=? WHERE lname=?", t, tgt);
             this.sendTo(tgt, { k: "notice", text: "auto" });
         }
+        if (why === "photo") {                                                                       // ۲ گزارش مستقل => عکس تا بررسی ادمین مخفی می‌شه
+            const pc = this.one("SELECT COUNT(DISTINCT rep) AS c FROM reports WHERE tgt=? AND why='photo' AND st='open' AND ts>?", tgt, t - 7 * 864e5).c;
+            const pr = this.one("SELECT photo!='' AS has, phhid FROM users WHERE lname=?", tgt);
+            if (pc >= 2 && pr && pr.has && !pr.phhid) {
+                this.sql.exec("UPDATE users SET phhid=1, phv=phv+1 WHERE lname=?", tgt);
+                this.log("photo-autohide", tgt, pc + " reports");
+                this.pushWithFriends(tgt);
+            }
+        }
         return J({ ok: 1 });
     }
 
@@ -330,7 +351,7 @@ export class App {
         if (path === "/api/admin/user") {
             const q = String(url.searchParams.get("u") || "");
             if (!NAME_RE.test(q)) return J({ e: "bad" }, 400);
-            const u = this.one("SELECT name, warns, ban, banwhy, rating, w, l, d, created, phv, photo!='' AS hasph FROM users WHERE lname=?", q.toLowerCase());
+            const u = this.one("SELECT name, warns, ban, banwhy, rating, w, l, d, created, phv, photo!='' AS hasph, photo AS pimg, phhid, phbad, phlock FROM users WHERE lname=?", q.toLowerCase());
             if (!u) return J({ e: "nouser" }, 404);
             const past = rows("SELECT ts, why, st, ctx FROM reports WHERE tgt=? ORDER BY ts DESC LIMIT 15", q.toLowerCase());
             return J({ user: u, past, online: this.isOnline(q.toLowerCase()) });
@@ -361,7 +382,13 @@ export class App {
         } else if (a === "dismiss") {
             close("dismiss");
         } else if (a === "nophoto") {
-            this.sql.exec("UPDATE users SET photo='', phv=phv+1 WHERE lname=?", ln);
+            const pr = this.one("SELECT phh FROM users WHERE lname=?", ln);
+            if (pr && pr.phh) this.sql.exec("INSERT OR IGNORE INTO badphotos (h, ts) VALUES (?,?)", pr.phh, this.now());
+            this.sql.exec("UPDATE users SET photo='', phh='', phhid=0, phbad=phbad+1, phv=phv+1 WHERE lname=?", ln);
+            this.sql.exec("UPDATE users SET phlock=? WHERE lname=? AND phbad>=3", this.now() + 7 * 864e5, ln);
+            this.pushWithFriends(ln);
+        } else if (a === "okphoto") {
+            this.sql.exec("UPDATE users SET phhid=0, phv=phv+1 WHERE lname=?", ln);
             this.pushWithFriends(ln);
         } else if (a === "reset") {
             this.sql.exec("UPDATE users SET rating=1000, w=0, l=0, d=0 WHERE lname=?", ln);

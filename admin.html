@@ -171,7 +171,7 @@ button.ok { background: var(--ok); color:#00170e; border-color: transparent; }
       if (!r.j.groups.length) b.appendChild(el("p", "mut", "موردی نیست."));
       r.j.groups.forEach(function (g) { var c = el("div", "card"); c.appendChild(el("b", "", g.n + " حساب: ")); c.appendChild(el("span", "", g.names.join("، "))); b.appendChild(c); });
     });
-    var AN = { warn: "هشدار", ban: "مسدود", unban: "رفع مسدودی", clearwarn: "پاک کردن هشدار", dismiss: "رد گزارش", reset: "ریست امتیاز", nophoto: "حذف عکس", delete: "حذف حساب", broadcast: "اعلان" };
+    var AN = { warn: "هشدار", ban: "مسدود", unban: "رفع مسدودی", clearwarn: "پاک کردن هشدار", dismiss: "رد گزارش", reset: "ریست امتیاز", nophoto: "حذف عکس", okphoto: "تایید عکس", delete: "حذف حساب", broadcast: "اعلان" };
     call("/api/admin/actions").then(function (r) {
       if (r.s !== 200) return; var b = $("acts"); b.textContent = "";
       if (!r.j.actions.length) b.appendChild(el("p", "mut", "هنوز اقدامی ثبت نشده."));
@@ -193,7 +193,7 @@ button.ok { background: var(--ok); color:#00170e; border-color: transparent; }
       var ub = el("button", "ok", "رفع مسدودی"); ub.onclick = function () { act(u.name, "unban", {}); };
       var cw = el("button", "", "پاک کردن هشدارها"); cw.onclick = function () { act(u.name, "clearwarn", {}); };
       var np = null;
-      if (u.hasph) { var im = document.createElement("img"); im.src = "/api/photo/" + encodeURIComponent(u.name) + "?v=" + u.phv; im.width = 64; im.height = 64; im.style.borderRadius = "50%"; im.style.display = "block"; im.style.margin = "6px 0"; c.appendChild(im); np = el("button", "bad", "حذف عکس پروفایل"); np.onclick = function () { act(u.name, "nophoto", {}); }; }
+      if (u.hasph) { var im = document.createElement("img"); im.src = "data:image/jpeg;base64," + u.pimg; im.width = 64; im.height = 64; im.style.borderRadius = "50%"; im.style.display = "block"; im.style.margin = "6px 0"; c.appendChild(im); np = el("button", "bad", "حذف عکس پروفایل"); np.onclick = function () { act(u.name, "nophoto", {}); }; if (u.phhid) { var ok = el("button", "ok", "مخفی شده با گزارش — تایید عکس"); ok.onclick = function () { act(u.name, "okphoto", {}); }; c.appendChild(ok); } }
       var rs = el("button", "", "ریست امتیاز"); rs.onclick = function () { if (confirm("امتیاز و آمار " + u.name + " صفر بشه؟")) act(u.name, "reset", {}); };
       var dl = el("button", "bad", "حذف حساب"); dl.onclick = function () { if (confirm("حساب " + u.name + " برای همیشه پاک بشه؟") && prompt("برای تأیید اسم کاربر رو تایپ کن") === u.name) { act(u.name, "delete", {}); $("user").textContent = ""; } };
       [w, b, ub, cw, np, rs, dl].filter(Boolean).forEach(function (x) { row.appendChild(x); }); c.appendChild(row);
