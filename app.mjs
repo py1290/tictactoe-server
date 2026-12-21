@@ -1,6 +1,7 @@
 // منطق حساب کاربری، رتبه‌بندی، دوستی و دعوت به بازی.
 // بدون وابستگی به Cloudflare: فقط یه «sql.exec(query, ...args)» لازم داره (توی تست با node:sqlite).
 import { makeBadCheck } from "./badwords.mjs";
+import { nudityScore, NSFW_THRESHOLD } from "./nsfw.mjs";
 const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
 const KEY_RE = /^[0-9a-f]{64}$/;
 const ROOM_RE = /^[A-Z0-9]{5}$/;
@@ -34,7 +35,10 @@ export class App {
         this.games = new Map();       // شناسه‌ی بازی -> { t, p: {نام: حریفش} } برای تأیید هویت حریف
         this.online = new Map();      // نام (کوچیک) -> مجموعه‌ی اتصال‌ها
         this.pending = new Map();     // گزارش نتیجه‌ی بازی‌ها تا تأیید طرف مقابل
-        this.hits = new Map();        // محدودیت تعداد درخواست
+        this.hits = new Map();        // پنجره‌ی ثابت (ثبت‌نام و ورود)
+        this.buckets = new Map();     // سطل توکن (عکس، گزارش، دوست‌شدن)
+        this.locks = new Map();       // قفل تدریجی رمز اشتباه
+        this.nsfw = opts.nsfw || (async (buf) => { const v = await nudityScore(buf); return v === null ? null : { score: v, bad: v >= NSFW_THRESHOLD }; });
         this.done = new Map();        // نتیجه‌هایی که قبلاً حساب شدن (جلوگیری از حساب دوباره)
         this.claims = new Map();      // ادعای «حریفم رفت» تا تأیید یا انقضا
         this.ipSecret = String(opts.ipSecret || opts.adminKey || "ttt");
@@ -58,14 +62,52 @@ export class App {
     one(q, ...a) { return this.all(q, ...a)[0]; }
 
     // ---------- محدودیت نرخ ----------
+    // پاک‌سازی: اول فقط ورودی‌های تموم‌شده؛ اگه هنوز زیاد بود فقط قدیمی‌ترین‌ها (نه همه‌چیز)
+    sweep(map, expired, max = 20000) {
+        if (map.size <= max) return;
+        for (const [k, v] of map) if (expired(v)) map.delete(k);
+        if (map.size > max) { let drop = Math.ceil(map.size * 0.25); for (const k of map.keys()) { if (drop-- <= 0) break; map.delete(k); } }
+    }
+
+    // پنجره‌ی ثابت: فقط برای ثبت‌نام و ورود
     limited(key, max, ms) {
         const t = this.now();
-        if (this.hits.size > 5000) this.hits.clear();
+        this.sweep(this.hits, (h) => t - h.t > h.ms);
         let h = this.hits.get(key);
-        if (!h || t - h.t > ms) h = { t, n: 0 };
+        if (!h || t - h.t > ms) h = { t, n: 0, ms };
         h.n++;
         this.hits.set(key, h);
         return h.n > max;
+    }
+
+    // سطل توکن: چند سطل همزمان [ظرفیت، توکن در ثانیه]؛ هر کدوم خالی بود رد می‌شه و ثانیه‌ی انتظار برمی‌گرده
+    allow(key, rules) {
+        const t = this.now();
+        this.sweep(this.buckets, (b) => t - b.t > 3 * 864e5);
+        const bs = rules.map(([cap, rate], i) => {
+            const id = key + "#" + i, b = this.buckets.get(id) || { tok: cap, t };
+            const tok = Math.min(cap, b.tok + (t - b.t) / 1000 * rate);
+            return { id, cap, rate, tok };
+        });
+        const bad = bs.filter((b) => b.tok < 1);
+        if (bad.length) return { ok: false, wait: Math.ceil(Math.max(...bad.map((b) => (1 - b.tok) / b.rate))) };
+        for (const b of bs) this.buckets.set(b.id, { tok: b.tok - 1, t });
+        return { ok: true, wait: 0 };
+    }
+
+    // قفل تدریجی برای رمز اشتباه (به ازای نام + IP): ۳ ثانیه، ۱۰ ثانیه، ۱ دقیقه، ۵ دقیقه، ۱۵ دقیقه
+    lockLeft(key) {
+        const l = this.locks.get(key), t = this.now();
+        return l && l.until > t ? Math.ceil((l.until - t) / 1000) : 0;
+    }
+    lockFail(key) {
+        const t = this.now();
+        this.sweep(this.locks, (l) => t - l.last > 3600e3, 10000);
+        let l = this.locks.get(key);
+        if (!l || t - l.last > 3600e3) l = { f: 0, until: 0, last: t };
+        l.f++; l.last = t;
+        l.until = t + [3, 10, 60, 300, 900][Math.min(l.f, 5) - 1] * 1000;
+        this.locks.set(key, l);
     }
 
     // ---------- HTTP ----------
@@ -117,21 +159,28 @@ export class App {
                 const ids = ["neon", "ice", "fire", "violet", "jade", "rose"];
                 const own = Array.isArray(o.o) ? [...new Set(o.o.filter((x) => ids.includes(x)))] : [];
                 if (!own.includes("neon")) own.unshift("neon");
-                const g = Math.max(0, Math.min(99999, parseInt(o.g, 10) || 0));
-                const e = own.includes(o.e) ? o.e : "neon";
-                this.sql.exec("UPDATE users SET skj=? WHERE lname=?", JSON.stringify({ g, o: own, e }), ln);
+                const I = (v, mx) => Math.max(0, Math.min(mx, parseInt(v, 10) || 0));
+                const D = (v) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : "");
+                const out = {
+                    g: I(o.g, 99999), o: own, e: own.includes(o.e) ? o.e : "neon",
+                    x: I(o.x, 9999999),                                              // XP پاداش مأموریت‌ها
+                    d: D(o.d), p: [0, 1, 2].map((i) => I((o.p || [])[i], 99)), c: o.c ? 1 : 0,   // مأموریت روزانه
+                    sn: I(o.sn, 9999), sd: D(o.sd),                                  // ورود روزانه
+                    l: o.l ? 1 : 0, sg: o.sg ? 1 : 0,                                // پاداش سطح ۲۵ و ثبت‌نام
+                };
+                this.sql.exec("UPDATE users SET skj=? WHERE lname=?", JSON.stringify(out), ln);
                 return J({ me: this.me(ln) });
             }
             case "/api/photo": {
                 const ln = await this.auth(req);
                 if (!ln) return J({ e: "auth" }, 401);
-                if (this.limited("ph:" + ln, 8, 3600e3)) return J({ e: "rate" }, 429);
                 const d = body.d;
                 const u = this.one("SELECT phlock, phbad, w+l+d AS g FROM users WHERE lname=?", ln);
                 if (d === "") this.sql.exec("UPDATE users SET photo='', phh='', phhid=0, phv=phv+1 WHERE lname=?", ln);
                 else {
                     if (u.phlock > this.now()) return J({ e: "photolock", until: u.phlock }, 403);
-                    if (this.limited("phd:" + ln, 3, 864e5)) return J({ e: "photolimit" }, 429);       // حداکثر ۳ تعویض در روز
+                    const al = this.allow("ph:" + ln, [[3, 3 / 3600], [1, 1 / 30]]);                   // ساعتی ۳ تا، ولی پشت‌سرهم نه (۳۰ ثانیه فاصله)
+                    if (!al.ok) return J({ e: "photolimit", wait: al.wait }, 429);
                     if (typeof d !== "string" || d.length < 100 || d.length > 12000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(d)) return J({ e: "bad" }, 400);
                     const buf = Buffer.from(d, "base64");
                     if (!(buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff)) return J({ e: "bad" }, 400);   // فقط JPEG
@@ -141,6 +190,13 @@ export class App {
                         this.sql.exec("UPDATE users SET phbad=?, phlock=? WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
                         this.log("photo-blocked", ln, "strike " + n);
                         return J({ e: "photobad" }, 400);
+                    }
+                    const nv = await this.nsfw(buf);                                                     // مدل سبک روی عکس ۹۶ پیکسلی
+                    if (nv && nv.bad) {
+                        const n = (u.phbad || 0) + 1;
+                        this.sql.exec("UPDATE users SET phbad=?, phlock=? WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
+                        this.log("photo-nsfw", ln, "strike " + n + " score " + Number(nv.score || 0).toFixed(2));
+                        return J({ e: n >= 3 ? "photolock" : "photobad" }, n >= 3 ? 403 : 400);
                     }
                     this.sql.exec("UPDATE users SET photo=?, phh=?, phhid=0, phv=phv+1 WHERE lname=?", d, h, ln);
                 }
@@ -165,9 +221,12 @@ export class App {
                 if (typeof u !== "string" || !NAME_RE.test(u) || typeof k !== "string" || !KEY_RE.test(k)) return J({ e: "bad" }, 400);
                 const ln = u.toLowerCase();
                 if (this.limited("lu:" + ln, 10, 600e3)) return J({ e: "rate" }, 429);
+                const lk = ln + "|" + ip, left = this.lockLeft(lk);
+                if (left) return J({ e: "wait", s: left }, 429);
                 const row = this.one("SELECT salt, hash, ban, banwhy FROM users WHERE lname=?", ln);
                 const h = await sha256((row ? row.salt : "x") + k);
-                if (!row || !same(h, row.hash)) return J({ e: "bad" }, 401);
+                if (!row || !same(h, row.hash)) { this.lockFail(lk); return J({ e: "bad", s: this.lockLeft(lk) }, 401); }
+                this.locks.delete(lk);
                 if (row.ban === -1 || row.ban > this.now()) return J({ e: "banned", until: row.ban, why: row.banwhy || "" }, 403);
                 return J({ token: await this.newSession(ln), me: this.me(ln) });
             }
@@ -251,7 +310,8 @@ export class App {
         const tgt = body.u.toLowerCase();
         if (tgt === me) return J({ e: "self" }, 400);
         if (!this.one("SELECT 1 AS x FROM users WHERE lname=?", tgt)) return J({ e: "nouser" }, 404);
-        if (this.limited("rp:" + me, 8, 864e5)) return J({ e: "rate" }, 429);
+        const al = this.allow("rp:" + me, [[3, 1 / 30], [8, 8 / 86400]]);
+        if (!al.ok) return J({ e: "rate", wait: al.wait }, 429);
         const t = this.now();
         if (this.one("SELECT 1 AS x FROM reports WHERE rep=? AND tgt=? AND ts>?", me, tgt, t - 864e5)) return J({ ok: 1, dup: 1 });
 
@@ -485,6 +545,7 @@ export class App {
 
         switch (m.k) {
             case "friend-add": {
+                if (!this.allow("fa:" + me, [[5, 1 / 10], [30, 30 / 3600]]).ok) { sock.send({ k: "err", c: "rate" }); return; }
                 if (!other) { sock.send({ k: "err", c: "nouser" }); return; }
                 if (other.lname === me) { sock.send({ k: "err", c: "self" }); return; }
                 if (this.one("SELECT 1 AS x FROM friends WHERE a=? AND b=?", me, other.lname)) { sock.send({ k: "err", c: "already" }); return; }

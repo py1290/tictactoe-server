@@ -10,6 +10,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Hub } from "./hub.mjs";
 import { App } from "./app.mjs";
+import { warmup as nsfwWarmup } from "./nsfw.mjs";
 
 const PORT = Number(process.env.PORT) || 8080;
 const DB_PATH = process.env.DB_PATH || "./data/ttt.db";
@@ -38,6 +39,8 @@ const app = new App(sql, {
     adminKey: process.env.ADMIN_KEY || "",            // رمز پنل ادمین (حداقل ۱۲ حرف)
     badWords: (process.env.BAD_WORDS || "").split(",").map((x) => x.trim()).filter(Boolean),
 });
+
+nsfwWarmup();                                       // مدل چک عکس (اگه باشه) از همون اول لود می‌شه و وضعیتش توی لاگ نوشته می‌شه
 
 const clientIp = (q) => String(q.headers["x-real-ip"] || String(q.headers["x-forwarded-for"] || "").split(",")[0].trim() || q.socket.remoteAddress || "local");
 
