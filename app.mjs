@@ -210,9 +210,10 @@ export class App {
                     if (nv && nv.bad) {
                         const n = (u.phbad || 0) + 1;
                         this.sql.exec("UPDATE users SET phbad=?, phlock=? WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
-                        this.log("photo-nsfw", ln, "strike " + n + " score " + Number(nv.score || 0).toFixed(2));
+                        this.log("photo-nsfw", ln, "strike " + n + " score " + Number(nv.score || 0).toFixed(2) + (checked ? " (۳۲۰)" : " (۹۶)"));
                         return J({ e: n >= 3 ? "photolock" : "photobad" }, n >= 3 ? 403 : 400);
                     }
+                    this.log("photo-ok", ln, "امتیاز " + (nv ? Number(nv.score).toFixed(3) : "بدون مدل") + " | " + (checked ? "از نسخه‌ی ۳۲۰" : "از نسخه‌ی ۹۶ (کلاینت قدیمی یا بدون jpeg-js)"));
                     this.sql.exec("UPDATE users SET photo=?, phh=?, phhid=0, phv=phv+1 WHERE lname=?", d2, h, ln);
                 }
                 this.pushWithFriends(ln);
@@ -299,6 +300,7 @@ export class App {
                 return J(this.live());
             case "/api/admin/live":
             case "/api/admin/scan":
+            case "/api/admin/pscore":
             case "/api/admin/reports":
             case "/api/admin/act":
             case "/api/admin/user":
@@ -469,6 +471,12 @@ export class App {
             for (const tb of ["users", "friends", "requests", "pairs", "reports", "actions"]) dump[tb] = rows("SELECT * FROM " + tb);
             for (const u of dump.users) { delete u.salt; delete u.hash; }   // رمزها توی بکاپ نیست
             return J({ at: t, ...dump });
+        }
+        if (path === "/api/admin/pscore") {                                              // نمره‌ی مدل برای عکس ذخیره‌شده‌ی یک کاربر (برای تنظیم آستانه)
+            const r = this.one("SELECT photo FROM users WHERE lname=?", String(body.u || "").toLowerCase());
+            if (!r || !r.photo) return J({ e: "nophoto" }, 404);
+            const nv = await this.nsfw(Buffer.from(r.photo, "base64"));
+            return J({ score: nv ? nv.score : null, bad: nv ? !!nv.bad : null, threshold: NSFW_THRESHOLD, model: nsfwStatus().fast });
         }
         if (path === "/api/admin/scan") {
             if (req.method === "POST") { this.scanPhotos().then((r) => console.log("[nsfw] اسکن دستی:", JSON.stringify(r))); return J({ ok: 1, started: 1 }); }
