@@ -1,61 +1,113 @@
-// چک عکس پروفایل با مدل سبک NudeNet (ONNX) روی همین سرور.
-// اختیاری: اگه onnxruntime-node یا فایل مدل نباشه، چک خاموشه (عکس ذخیره می‌شه) و فقط یه بار توی لاگ می‌نویسه.
-//   مدل:  models/nudenet.onnx   (نسخه‌ی 320n از https://github.com/notAI-tech/NudeNet/releases)
-//   ENV:  NSFW_MODEL=مسیر مدل (اختیاری)   NSFW_THRESHOLD=0.40 (اختیاری)   NSFW_OFF=1 برای خاموش کردن
-const SIZE = 320;
+// چک عکس پروفایل با NudeNet (ONNX) روی همین سرور. اختیاری: اگه onnxruntime-node یا فایل مدل نباشه، چک خاموشه.
+//  ۱) مدل سریع موقع آپلود (نسخه‌ی 320):  models/nudenet.onnx  یا  models/320n.onnx
+//  ۲) مدل دقیق برای اسکن روزانه‌ی همه‌ی عکس‌ها (نسخه‌ی 640 کوانتایز):  models/640m_int8.onnx
+//     مدل اسکن فقط موقع اسکن لود می‌شه و بعدش آزاد می‌شه تا رم Railway اشغال نمونه.
+//   ENV: NSFW_MODEL / NSFW_SCAN_MODEL (مسیر)   NSFW_THRESHOLD=0.40   NSFW_SCAN_THRESHOLD=0.35   NSFW_OFF=1
+import fs from "node:fs";
 const EXPOSED = [2, 3, 4, 6, 14];   // BUTTOCKS / FEMALE_BREAST / FEMALE_GENITALIA / ANUS / MALE_GENITALIA (همه "EXPOSED")
+const here = (f) => new URL("./models/" + f, import.meta.url).pathname;
+const flat = (f) => new URL("./" + f, import.meta.url).pathname;      // اگه پوشه‌ی models نساختی، کنار app.mjs هم پیدا می‌شه
+const pick = (env, names) => process.env[env] || [...names.map(here), ...names.map(flat)].find((p) => fs.existsSync(p)) || here(names[0]);
 
-let state = null;       // { ort, session, jpeg, inName } | false
+const mb = () => Math.round(process.memoryUsage().rss / 1048576) + "MB";
+let libs = null;        // { ort, jpeg } | false
+let fast = null;        // { session, size } | false
 let chain = Promise.resolve();
 
-async function load() {
-    if (state !== null) return state;
-    if (process.env.NSFW_OFF) { console.log("[nsfw] خاموش (NSFW_OFF)"); return (state = false); }
+async function getLibs() {
+    if (libs !== null) return libs;
+    if (process.env.NSFW_OFF) { console.log("[nsfw] خاموش (NSFW_OFF)"); return (libs = false); }
     try {
         const ort = await import("onnxruntime-node");
-        const jpeg = (await import("jpeg-js")).default;
-        const path = process.env.NSFW_MODEL || new URL("./models/nudenet.onnx", import.meta.url).pathname;
-        const session = await (ort.default || ort).InferenceSession.create(path);
-        state = { ort: ort.default || ort, session, jpeg, inName: session.inputNames[0] };
-        console.log("[nsfw] روشنه:", path);
-    } catch (e) {
-        console.log("[nsfw] خاموش (مدل یا پکیج نیست):", String(e.message || e).slice(0, 120));
-        state = false;
-    }
-    return state;
+        libs = { ort: ort.default || ort, jpeg: (await import("jpeg-js")).default };
+    } catch (e) { console.log("[nsfw] خاموش (پکیج نیست):", String(e.message || e).slice(0, 120)); libs = false; }
+    return libs;
+}
+async function open(path, size) {
+    const L = await getLibs();
+    if (!L) return null;
+    const session = await L.ort.InferenceSession.create(path, { executionProviders: ["cpu"], graphOptimizationLevel: "all" });
+    return { session, size };
+}
+async function loadFast() {
+    if (fast !== null) return fast;
+    const path = pick("NSFW_MODEL", ["nudenet.onnx", "320n.onnx"]);
+    try { fast = (await open(path, 320)) || false; if (fast) console.log("[nsfw] روشنه (آپلود):", path); }
+    catch (e) { console.log("[nsfw] خاموش (مدل سریع نیست):", String(e.message || e).slice(0, 120)); fast = false; }
+    return fast;
 }
 
-// عکس JPEG -> امتیاز بیشینه‌ی بخش‌های «EXPOSED» (۰ تا ۱)؛ null یعنی چک خاموشه
+// عکس JPEG -> ورودی مدل (resize ساده؛ عکس‌ها مربعی ۹۶ هستن)
+function toTensor(L, buf, size) {
+    const img = L.jpeg.decode(buf, { useTArray: true, formatAsRGBA: true });
+    const out = new Float32Array(3 * size * size), P = size * size;
+    for (let y = 0; y < size; y++) {
+        const sy = Math.min(img.height - 1, Math.floor((y + 0.5) * img.height / size));
+        for (let x = 0; x < size; x++) {
+            const sx = Math.min(img.width - 1, Math.floor((x + 0.5) * img.width / size));
+            const i = (sy * img.width + sx) * 4, o = y * size + x;
+            out[o] = img.data[i] / 255; out[P + o] = img.data[i + 1] / 255; out[2 * P + o] = img.data[i + 2] / 255;
+        }
+    }
+    return new L.ort.Tensor("float32", out, [1, 3, size, size]);
+}
+async function score(m, buf) {
+    const L = await getLibs();
+    const res = await m.session.run({ [m.session.inputNames[0]]: toTensor(L, buf, m.size) });
+    const t = res[m.session.outputNames[0]];
+    const [, a, b] = t.dims;                       // [1, 4+کلاس‌ها, N] یا [1, N, 4+کلاس‌ها]
+    const chFirst = a < b, C = chFirst ? a : b, N = chFirst ? b : a;
+    let best = 0;
+    for (let n = 0; n < N; n++) for (const c of EXPOSED) {
+        if (4 + c >= C) continue;
+        const v = chFirst ? t.data[(4 + c) * N + n] : t.data[n * C + 4 + c];
+        if (v > best) best = v;
+    }
+    return best;
+}
+
+// موقع آپلود: امتیاز بیشینه‌ی بخش‌های «EXPOSED» (۰ تا ۱)؛ null یعنی چک خاموشه
 export async function nudityScore(buf) {
     const run = chain.then(async () => {
-        const s = await load();
-        if (!s) return null;
-        const img = s.jpeg.decode(buf, { useTArray: true, formatAsRGBA: true });
-        const out = new Float32Array(3 * SIZE * SIZE);
-        const P = SIZE * SIZE;
-        for (let y = 0; y < SIZE; y++) {
-            const sy = Math.min(img.height - 1, Math.floor((y + 0.5) * img.height / SIZE));
-            for (let x = 0; x < SIZE; x++) {
-                const sx = Math.min(img.width - 1, Math.floor((x + 0.5) * img.width / SIZE));
-                const i = (sy * img.width + sx) * 4, o = y * SIZE + x;
-                out[o] = img.data[i] / 255; out[P + o] = img.data[i + 1] / 255; out[2 * P + o] = img.data[i + 2] / 255;
-            }
-        }
-        const res = await s.session.run({ [s.inName]: new s.ort.Tensor("float32", out, [1, 3, SIZE, SIZE]) });
-        const t = res[s.session.outputNames[0]];
-        const [, a, b] = t.dims;                       // [1, 4+کلاس‌ها, N] یا [1, N, 4+کلاس‌ها]
-        const chFirst = a < b, C = chFirst ? a : b, N = chFirst ? b : a;
-        let best = 0;
-        for (let n = 0; n < N; n++) for (const c of EXPOSED) {
-            if (4 + c >= C) continue;
-            const v = chFirst ? t.data[(4 + c) * N + n] : t.data[n * C + 4 + c];
-            if (v > best) best = v;
-        }
-        return best;
+        const m = await loadFast();
+        return m ? score(m, buf) : null;
     }).catch((e) => { console.log("[nsfw] خطا:", String(e.message || e).slice(0, 120)); return null; });
     chain = run.then(() => {}, () => {});     // یکی‌یکی اجرا می‌شن تا CPU سرور قفل نشه
     return run;
 }
 
+// اسکن روزانه: مدل 640 رو لود می‌کنه، همه‌ی عکس‌ها (آرایه‌ی {id, buf}) رو می‌خونه، مدل رو آزاد می‌کنه.
+// onItem(id, score) برای هر عکس صدا زده می‌شه. اگه مدل نبود null برمی‌گردونه.
+export async function scanBatch(items, onItem) {
+    const job = chain.then(async () => {
+        const path = pick("NSFW_SCAN_MODEL", ["640m_int8.onnx"]);
+        if (!fs.existsSync(path)) { console.log("[nsfw] اسکن روزانه: مدل 640 نیست:", path); return null; }
+        let m = null;
+        try {
+            m = await open(path, 640);
+            if (!m) return null;
+            console.log("[nsfw] مدل 640 لود شد،", items.length, "عکس | رم:", mb());
+            let n = 0;
+            for (const it of items) {
+                try { await onItem(it.id, await score(m, it.buf)); n++; }
+                catch (e) { console.log("[nsfw] اسکن خطا", it.id, String(e.message || e).slice(0, 80)); }
+                await new Promise((r) => setImmediate(r));      // سرور بین عکس‌ها نفس بکشه
+            }
+            return n;
+        } finally {
+            try {
+                if (m?.session?.release) await m.session.release();
+                else console.log("[nsfw] هشدار: این نسخه‌ی onnxruntime-node متد release نداره؛ رم با GC آزاد می‌شه");
+            } catch {}
+            m = null;
+            try { if (global.gc) global.gc(); } catch {}
+            console.log("[nsfw] مدل 640 آزاد شد | رم:", mb());
+        }
+    }).catch((e) => { console.log("[nsfw] اسکن خطا:", String(e.message || e).slice(0, 120)); return null; });
+    chain = job.then(() => {}, () => {});
+    return job;
+}
+
 export const NSFW_THRESHOLD = Number(process.env.NSFW_THRESHOLD) || 0.4;
-export function warmup() { return load(); }
+export const NSFW_SCAN_THRESHOLD = Number(process.env.NSFW_SCAN_THRESHOLD) || 0.35;
+export function warmup() { return loadFast(); }
