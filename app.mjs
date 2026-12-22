@@ -1,7 +1,7 @@
 // منطق حساب کاربری، رتبه‌بندی، دوستی و دعوت به بازی.
 // بدون وابستگی به Cloudflare: فقط یه «sql.exec(query, ...args)» لازم داره (توی تست با node:sqlite).
 import { makeBadCheck } from "./badwords.mjs";
-import { nudityScore, NSFW_THRESHOLD } from "./nsfw.mjs";
+import { nudityScore, NSFW_THRESHOLD, scanBatch, NSFW_SCAN_THRESHOLD } from "./nsfw.mjs";
 const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
 const KEY_RE = /^[0-9a-f]{64}$/;
 const ROOM_RE = /^[A-Z0-9]{5}$/;
@@ -38,6 +38,7 @@ export class App {
         this.hits = new Map();        // پنجره‌ی ثابت (ثبت‌نام و ورود)
         this.buckets = new Map();     // سطل توکن (عکس، گزارش، دوست‌شدن)
         this.locks = new Map();       // قفل تدریجی رمز اشتباه
+        this.scanner = opts.scanner || scanBatch;
         this.nsfw = opts.nsfw || (async (buf) => { const v = await nudityScore(buf); return v === null ? null : { score: v, bad: v >= NSFW_THRESHOLD }; });
         this.done = new Map();        // نتیجه‌هایی که قبلاً حساب شدن (جلوگیری از حساب دوباره)
         this.claims = new Map();      // ادعای «حریفم رفت» تا تأیید یا انقضا
@@ -49,6 +50,7 @@ export class App {
             `CREATE TABLE IF NOT EXISTS requests (f TEXT, t TEXT, PRIMARY KEY (f, t))`,
             `CREATE TABLE IF NOT EXISTS pairs (k TEXT PRIMARY KEY, n INTEGER)`,
             `CREATE TABLE IF NOT EXISTS actions (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, act TEXT, tgt TEXT, info TEXT)`,
+            `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)`,
             `CREATE TABLE IF NOT EXISTS badphotos (h TEXT PRIMARY KEY, ts INTEGER)`,
             `CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, rep TEXT, tgt TEXT, why TEXT, ctx TEXT, ver INTEGER DEFAULT 0, st TEXT DEFAULT 'open')`,
         ]) this.sql.exec(q);
@@ -280,6 +282,10 @@ export class App {
                 return this.handleReport(req, body, J);
             case "/api/ping":
                 return J({ ok: 1 });
+            case "/api/live":
+                return J(this.live());
+            case "/api/admin/live":
+            case "/api/admin/scan":
             case "/api/admin/reports":
             case "/api/admin/act":
             case "/api/admin/user":
@@ -292,6 +298,54 @@ export class App {
                 return this.handleAdmin(req, path, body, ip, J);
         }
         return J({ e: "nf" }, 404);
+    }
+
+    // ---------- اسکن روزانه‌ی همه‌ی عکس‌ها با مدل 640 ----------
+    async scanPhotos() {
+        if (this.scanning) return { busy: 1 };
+        this.scanning = true;
+        try {
+            const rows = this.all("SELECT lname, photo FROM users WHERE photo!='' AND ban!=-1");
+            const items = rows.map((r) => ({ id: r.lname, buf: Buffer.from(r.photo, "base64") }));
+            let bad = 0;
+            const done = await this.scanner(items, (ln, sc) => {
+                if (sc == null || sc < NSFW_SCAN_THRESHOLD) return;
+                const u = this.one("SELECT photo, phh, phbad, phlock FROM users WHERE lname=?", ln);
+                if (!u || !u.photo) return;
+                if (u.phh) this.sql.exec("INSERT OR IGNORE INTO badphotos (h, ts) VALUES (?,?)", u.phh, this.now());
+                const n = (u.phbad || 0) + 1;
+                this.sql.exec("UPDATE users SET photo='', phh='', phhid=0, phv=phv+1, phbad=?, phlock=? WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
+                this.log("photo-scan", ln, "حذف شد، strike " + n + "، امتیاز " + Number(sc).toFixed(2));
+                bad++;
+            });
+            this.sql.exec("INSERT INTO settings (k,v) VALUES ('lastscan',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", String(this.now()));
+            return { scanned: done, total: items.length, removed: bad };
+        } finally { this.scanning = false; }
+    }
+    lastScan() { const r = this.one("SELECT v FROM settings WHERE k='lastscan'"); return r ? Number(r.v) || 0 : 0; }
+
+    // ---------- جشنواره و تخفیف (از پنل ادمین) ----------
+    live() {
+        const SKIN_IDS = ["ice", "fire", "violet", "jade", "rose"];
+        let v = {};
+        try { const r = this.one("SELECT v FROM settings WHERE k='live'"); if (r) v = JSON.parse(r.v); } catch { v = {}; }
+        const t = this.now();
+        const fest = ["yalda", "xmas"].includes(v.fest) && (!v.fu || v.fu > t) ? v.fest : "";
+        const disc = {};
+        if (!v.du || v.du > t) for (const id of SKIN_IDS) { const p = parseInt((v.disc || {})[id], 10); if (p >= 1 && p <= 90) disc[id] = p; }
+        const msg = fest || Object.keys(disc).length ? this.cleanLine(v.msg, 80) : "";
+        return { fest, fu: fest ? v.fu || 0 : 0, disc, du: Object.keys(disc).length ? v.du || 0 : 0, msg };
+    }
+    saveLive(b) {
+        const SKIN_IDS = ["ice", "fire", "violet", "jade", "rose"];
+        const t = this.now(), D = (x) => Math.max(0, Math.min(90, parseInt(x, 10) || 0));
+        const fest = ["yalda", "xmas"].includes(b.fest) ? b.fest : "";
+        const disc = {};
+        for (const id of SKIN_IDS) { const p = D((b.disc || {})[id]); if (p) disc[id] = p; }
+        const v = { fest, fu: fest && D(b.fd) ? t + D(b.fd) * 86400e3 : 0, disc, du: Object.keys(disc).length && D(b.dd) ? t + D(b.dd) * 86400e3 : 0, msg: this.cleanLine(b.msg, 80) };
+        this.sql.exec("INSERT INTO settings (k,v) VALUES ('live',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", JSON.stringify(v));
+        this.log("live", "", JSON.stringify({ fest, disc }));
+        return this.live();
     }
 
     // ---------- گزارش کاربران ----------
@@ -399,6 +453,14 @@ export class App {
             for (const tb of ["users", "friends", "requests", "pairs", "reports", "actions"]) dump[tb] = rows("SELECT * FROM " + tb);
             for (const u of dump.users) { delete u.salt; delete u.hash; }   // رمزها توی بکاپ نیست
             return J({ at: t, ...dump });
+        }
+        if (path === "/api/admin/scan") {
+            if (req.method === "POST") { this.scanPhotos().then((r) => console.log("[nsfw] اسکن دستی:", JSON.stringify(r))); return J({ ok: 1, started: 1 }); }
+            return J({ last: this.lastScan(), busy: !!this.scanning });
+        }
+        if (path === "/api/admin/live") {
+            if (req.method === "POST") return J({ ok: 1, live: this.saveLive(body) });
+            return J({ live: this.live() });
         }
         if (path === "/api/admin/broadcast") {
             const text = this.cleanLine(body.text, 200);

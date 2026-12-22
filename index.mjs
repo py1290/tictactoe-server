@@ -40,7 +40,17 @@ const app = new App(sql, {
     badWords: (process.env.BAD_WORDS || "").split(",").map((x) => x.trim()).filter(Boolean),
 });
 
-nsfwWarmup();                                       // مدل چک عکس (اگه باشه) از همون اول لود می‌شه و وضعیتش توی لاگ نوشته می‌شه
+nsfwWarmup();
+// اسکن روزانه‌ی همه‌ی عکس‌ها (مدل 640). زمان آخرین اسکن توی دیتابیسه، پس با هر دیپلوی دوباره اسکن نمی‌شه.
+function planScan() {
+    const DAY = 864e5;
+    const wait = Math.max(5 * 60e3, app.lastScan() + DAY - Date.now());
+    setTimeout(async () => {
+        try { console.log("[nsfw] اسکن روزانه:", JSON.stringify(await app.scanPhotos())); } catch (e) { console.log("[nsfw] اسکن روزانه خطا:", e.message); }
+        planScan();
+    }, Math.min(wait, 2 ** 31 - 1)).unref?.();
+}
+planScan();                                       // مدل چک عکس (اگه باشه) از همون اول لود می‌شه و وضعیتش توی لاگ نوشته می‌شه
 
 const clientIp = (q) => String(q.headers["x-real-ip"] || String(q.headers["x-forwarded-for"] || "").split(",")[0].trim() || q.socket.remoteAddress || "local");
 

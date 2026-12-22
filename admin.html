@@ -53,6 +53,21 @@ button.ok { background: var(--ok); color:#00170e; border-color: transparent; }
     <div class="mut">اعلان به همه‌ی بازیکن‌های آنلاینِ واردشده (ذخیره نمیشه)</div>
     <div class="row" style="margin-top:6px"><input id="bc" class="grow" maxlength="200" placeholder="متن اعلان"><button id="bcgo" class="warn">ارسال</button></div>
   </div>
+  <div class="card" id="livecard">
+    <div class="mut">جشنواره و تخفیف اسکین‌ها (برای همه‌ی بازیکن‌ها، حداکثر تا ۵ دقیقه بعد اعمال می‌شه)</div>
+    <div class="row" style="margin-top:6px">
+      <select id="lf" class="grow"><option value="">بدون جشنواره</option><option value="yalda">شب یلدا 🍉</option><option value="xmas">کریسمس 🎄</option></select>
+      <input id="lfd" type="number" min="0" max="90" placeholder="چند روز؟ (۰ = تا خودم بردارم)" class="grow">
+    </div>
+    <div class="row" style="margin-top:6px"><input id="lmsg" class="grow" maxlength="80" placeholder="متن بالای صفحه (خالی = متن پیش‌فرض)"></div>
+    <div class="mut" style="margin-top:10px">تخفیف درصدی (۰ = بدون تخفیف، حداکثر ۹۰)</div>
+    <div class="row" id="ldisc" style="margin-top:6px"></div>
+    <div class="row" style="margin-top:6px"><input id="ldd" type="number" min="0" max="90" placeholder="تخفیف چند روز؟ (۰ = نامحدود)" class="grow"><button id="lsave" class="ok">ذخیره</button></div>
+  </div>
+  <div class="card">
+    <div class="mut">اسکن همه‌ی عکس‌های پروفایل با مدل دقیق (خودش هر ۲۴ ساعت اجرا می‌شه)</div>
+    <div class="row" style="margin-top:6px"><span id="scst" class="grow mut"></span><button id="scgo" class="warn">اسکن همین حالا</button></div>
+  </div>
   <div id="user"></div>
   <h2 style="font-size:17px">گزارش‌های باز</h2>
   <div id="list"></div>
@@ -132,7 +147,7 @@ button.ok { background: var(--ok); color:#00170e; border-color: transparent; }
       if (r.s === 401) { logout(); say("کلید اشتباهه", true); return; }
       if (r.s === 429) { say("تعداد تلاش زیاد بود. چند دقیقه صبر کن.", true); return; }
       if (r.s !== 200) { say("خطا: " + (r.j.e || r.s), true); return; }
-      $("login").classList.add("hide"); $("app").classList.remove("hide"); extra();
+      $("login").classList.add("hide"); $("app").classList.remove("hide"); extra(); loadLive(); scanSt();
       var list = $("list"); list.textContent = "";
       if (!r.j.reports.length) list.appendChild(el("p", "mut", "گزارش بازی وجود نداره."));
       r.j.reports.forEach(function (g) { list.appendChild(card(g, r.j.now)); });
@@ -205,6 +220,13 @@ button.ok { background: var(--ok); color:#00170e; border-color: transparent; }
   $("go").onclick = function () { key = $("key").value.trim(); if (!key) return; try { sessionStorage.setItem("ttt_admin", key); } catch (e) {} load(); };
   $("key").addEventListener("keydown", function (e) { if (e.key === "Enter") $("go").click(); });
   $("uf").onclick = extra;
+
+  var SKN = [["ice","یخی"],["fire","آتشین"],["violet","بنفش"],["jade","یشمی"],["rose","رز"]];
+  $("ldisc").innerHTML = SKN.map(function (a) { return '<label style="display:flex;flex-direction:column;gap:2px;font-size:12px">' + a[1] + '<input type="number" min="0" max="90" data-sk="' + a[0] + '" style="width:70px" placeholder="0"></label>'; }).join("");
+  function loadLive() { call("/api/admin/live").then(function (r) { if (r.s !== 200) return; var l = r.j.live; $("lf").value = l.fest || ""; $("lmsg").value = l.msg || ""; SKN.forEach(function (a) { document.querySelector('[data-sk=' + a[0] + ']').value = l.disc[a[0]] || ""; }); var left = function (u) { return u ? Math.max(1, Math.ceil((u - Date.now()) / 864e5)) : ""; }; $("lfd").value = left(l.fu); $("ldd").value = left(l.du); }); }
+  $("lsave").onclick = function () { var d = {}; SKN.forEach(function (a) { d[a[0]] = parseInt(document.querySelector('[data-sk=' + a[0] + ']').value, 10) || 0; }); call("/api/admin/live", { fest: $("lf").value, fd: parseInt($("lfd").value, 10) || 0, msg: $("lmsg").value.trim(), disc: d, dd: parseInt($("ldd").value, 10) || 0 }).then(function (r) { if (r.s === 200) { say("ذخیره شد"); loadLive(); } else say("خطا", true); }); };
+  function scanSt() { call("/api/admin/scan").then(function (r) { if (r.s === 200) $("scst").textContent = r.j.busy ? "در حال اسکن…" : r.j.last ? "آخرین اسکن: " + new Date(r.j.last).toLocaleString("fa-IR") : "هنوز اسکن نشده"; }); }
+  $("scgo").onclick = function () { if (!confirm("همه‌ی عکس‌ها اسکن بشن؟ روی CPU سرور فشار میاد.")) return; call("/api/admin/scan", {}).then(function (r) { say(r.s === 200 ? "اسکن شروع شد، نتیجه توی «تاریخچه‌ی اقدام‌ها» و لاگ Railway میاد" : "خطا", r.s !== 200); setTimeout(scanSt, 1500); }); };
   $("bcgo").onclick = function () { var t = $("bc").value.trim(); if (!t || !confirm("این اعلان برای همه‌ی آنلاین‌ها ارسال بشه؟")) return; call("/api/admin/broadcast", { text: t }).then(function (r) { if (r.s === 200) { say("برای " + r.j.n + " اتصال ارسال شد"); $("bc").value = ""; extra(); } else say("خطا", true); }); };
   $("bk").onclick = function () { call("/api/admin/backup").then(function (r) { if (r.s !== 200) { say("خطا", true); return; } var a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(r.j)], { type: "application/json" })); a.download = "ttt-backup-" + new Date().toISOString().slice(0, 10) + ".json"; a.click(); }); };
   $("reload").onclick = load; $("find").onclick = showUser; $("out").onclick = logout;
