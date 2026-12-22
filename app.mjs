@@ -1,7 +1,7 @@
 // منطق حساب کاربری، رتبه‌بندی، دوستی و دعوت به بازی.
 // بدون وابستگی به Cloudflare: فقط یه «sql.exec(query, ...args)» لازم داره (توی تست با node:sqlite).
 import { makeBadCheck } from "./badwords.mjs";
-import { nudityScore, NSFW_THRESHOLD, scanBatch, NSFW_SCAN_THRESHOLD } from "./nsfw.mjs";
+import { nudityScore, NSFW_THRESHOLD, scanBatch, NSFW_SCAN_THRESHOLD, nsfwActive } from "./nsfw.mjs";
 const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
 const KEY_RE = /^[0-9a-f]{64}$/;
 const ROOM_RE = /^[A-Z0-9]{5}$/;
@@ -38,6 +38,7 @@ export class App {
         this.hits = new Map();        // پنجره‌ی ثابت (ثبت‌نام و ورود)
         this.buckets = new Map();     // سطل توکن (عکس، گزارش، دوست‌شدن)
         this.locks = new Map();       // قفل تدریجی رمز اشتباه
+        this.nsfwOn = opts.nsfw ? () => true : nsfwActive;
         this.scanner = opts.scanner || scanBatch;
         this.nsfw = opts.nsfw || (async (buf) => { const v = await nudityScore(buf); return v === null ? null : { score: v, bad: v >= NSFW_THRESHOLD }; });
         this.done = new Map();        // نتیجه‌هایی که قبلاً حساب شدن (جلوگیری از حساب دوباره)
@@ -147,7 +148,7 @@ export class App {
         if (req.method === "GET" && path.startsWith("/api/photo/")) {
             const nm = decodeURIComponent(path.slice(11)).toLowerCase();
             const r = NAME_RE.test(nm) ? this.one("SELECT photo, ban, phhid, w+l+d AS g FROM users WHERE lname=?", nm) : null;
-            if (!r || !r.photo || r.phhid || r.g < PHOTO_MIN_GAMES || r.ban === -1 || r.ban > this.now()) return new Response("", { status: 404 });
+            if (!r || !r.photo || r.phhid || r.g < this.minGames() || r.ban === -1 || r.ban > this.now()) return new Response("", { status: 404 });
             return new Response(Buffer.from(r.photo, "base64"), { headers: { "Content-Type": "image/jpeg", "Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "cross-origin", "Content-Security-Policy": "default-src 'none'" } });
         }
 
@@ -203,7 +204,7 @@ export class App {
                     this.sql.exec("UPDATE users SET photo=?, phh=?, phhid=0, phv=phv+1 WHERE lname=?", d, h, ln);
                 }
                 this.pushWithFriends(ln);
-                return J({ me: this.me(ln), wait: d !== "" && u.g < PHOTO_MIN_GAMES ? PHOTO_MIN_GAMES : 0 });
+                return J({ me: this.me(ln), wait: d !== "" && u.g < this.minGames() ? this.minGames() : 0 });
             }
             case "/api/signup": {
                 if (this.limited("su:" + ip, 10, 3600e3)) return J({ e: "rate" }, 429);
@@ -299,6 +300,9 @@ export class App {
         }
         return J({ e: "nf" }, 404);
     }
+
+    // وقتی مدل چک عکس روشنه، عکس تأییدشده همون لحظه برای همه دیده می‌شه؛ اگه مدل خاموشه، بعد از ۳ بازی (PHOTO_MIN_GAMES)
+    minGames() { return this.nsfwOn() ? 0 : PHOTO_MIN_GAMES; }
 
     // ---------- اسکن روزانه‌ی همه‌ی عکس‌ها با مدل 640 ----------
     async scanPhotos() {
@@ -535,8 +539,8 @@ export class App {
     }
 
     me(ln) {
-        const r = this.one("SELECT name, avatar, phv, skj, rating, w, l, d FROM users WHERE lname=?", ln);
-        return r && { name: r.name, avatar: r.avatar, ph: r.phv, sk: r.skj, rating: r.rating, w: r.w, l: r.l, d: r.d };
+        const r = this.one("SELECT name, avatar, phv, skj, rating, w, l, d, photo FROM users WHERE lname=?", ln);
+        return r && { name: r.name, avatar: r.avatar, ph: r.phv, pimg: r.photo ? "data:image/jpeg;base64," + r.photo : "", sk: r.skj, rating: r.rating, w: r.w, l: r.l, d: r.d };
     }
     async newSession(ln) {
         const t = rand(32);

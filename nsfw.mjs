@@ -110,4 +110,5 @@ export async function scanBatch(items, onItem) {
 
 export const NSFW_THRESHOLD = Number(process.env.NSFW_THRESHOLD) || 0.4;
 export const NSFW_SCAN_THRESHOLD = Number(process.env.NSFW_SCAN_THRESHOLD) || 0.35;
+export const nsfwActive = () => !!fast;
 export function warmup() { return loadFast(); }
