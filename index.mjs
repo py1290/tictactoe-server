@@ -60,7 +60,7 @@ const srv = http.createServer(async (q, r) => {
         const url = new URL(q.url, "http://x");
         // پنل ادمین: از همین سرور سرو میشه (روی سایت بازی نیست). فقط با ADMIN_KEY کار می‌کنه.
         if (url.pathname === "/admin" && ADMIN_HTML && (process.env.ADMIN_KEY || "").length >= 12) {
-            r.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex", "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'" });
+            r.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex", "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'" });
             return r.end(ADMIN_HTML);
         }
         if (!url.pathname.startsWith("/api/")) {

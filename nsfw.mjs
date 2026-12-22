@@ -10,6 +10,7 @@ const flat = (f) => new URL("./" + f, import.meta.url).pathname;      // اگه 
 const pick = (env, names) => process.env[env] || [...names.map(here), ...names.map(flat)].find((p) => fs.existsSync(p)) || here(names[0]);
 
 const mb = () => Math.round(process.memoryUsage().rss / 1048576) + "MB";
+let lastErr = "";
 let libs = null;        // { ort, jpeg } | false
 let fast = null;        // { session, size } | false
 let chain = Promise.resolve();
@@ -20,7 +21,7 @@ async function getLibs() {
     try {
         const ort = await import("onnxruntime-node");
         libs = { ort: ort.default || ort, jpeg: (await import("jpeg-js")).default };
-    } catch (e) { console.log("[nsfw] خاموش (پکیج نیست):", String(e.message || e).slice(0, 120)); libs = false; }
+    } catch (e) { lastErr = "پکیج onnxruntime-node/jpeg-js نصب نشده: " + String(e.message || e).slice(0, 100); console.log("[nsfw] خاموش (پکیج نیست):", String(e.message || e).slice(0, 120)); libs = false; }
     return libs;
 }
 async function open(path, size) {
@@ -33,7 +34,7 @@ async function loadFast() {
     if (fast !== null) return fast;
     const path = pick("NSFW_MODEL", ["nudenet.onnx", "320n.onnx"]);
     try { fast = (await open(path, 320)) || false; if (fast) console.log("[nsfw] روشنه (آپلود):", path); }
-    catch (e) { console.log("[nsfw] خاموش (مدل سریع نیست):", String(e.message || e).slice(0, 120)); fast = false; }
+    catch (e) { lastErr = "مدل لود نشد (" + path.split("/").pop() + "): " + String(e.message || e).slice(0, 100); console.log("[nsfw] خاموش (مدل سریع نیست):", String(e.message || e).slice(0, 120)); fast = false; }
     return fast;
 }
 
@@ -108,7 +109,31 @@ export async function scanBatch(items, onItem) {
     return job;
 }
 
-export const NSFW_THRESHOLD = Number(process.env.NSFW_THRESHOLD) || 0.4;
+// عکس ۳۲۰ پیکسلی از کلاینت: امتیاز مدل + نسخه‌ی ۹۶ پیکسلی که خود سرور می‌سازه (که چیزی که چک شد همونیه که ذخیره می‌شه)
+export async function inspect(buf320) {
+    const run = chain.then(async () => {
+        const L = await getLibs();
+        if (!L) return null;
+        const img = L.jpeg.decode(buf320, { useTArray: true, formatAsRGBA: true });
+        if (img.width !== img.height || img.width < 192 || img.width > 480) return { bad: "size" };
+        const m = await loadFast();
+        const sc = m ? await score(m, buf320) : null;
+        const S = 192, k = img.width / S, out = new Uint8Array(S * S * 4);
+        for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+            let r = 0, g = 0, b = 0, c = 0;
+            for (let yy = Math.floor(y * k); yy < Math.min(img.height, Math.ceil((y + 1) * k)); yy++)
+                for (let xx = Math.floor(x * k); xx < Math.min(img.width, Math.ceil((x + 1) * k)); xx++) { const i = (yy * img.width + xx) * 4; r += img.data[i]; g += img.data[i + 1]; b += img.data[i + 2]; c++; }
+            const o = (y * S + x) * 4; out[o] = r / c; out[o + 1] = g / c; out[o + 2] = b / c; out[o + 3] = 255;
+        }
+        return { score: sc, small: Buffer.from(L.jpeg.encode({ data: out, width: S, height: S }, 88).data).toString("base64") };
+    }).catch((e) => { console.log("[nsfw] خطا:", String(e.message || e).slice(0, 120)); return null; });
+    chain = run.then(() => {}, () => {});
+    return run;
+}
+export function nsfwStatus() {
+    return { pkg: libs === null ? "هنوز لود نشده" : libs ? "نصب شده" : "نصب نیست", fast: fast ? "روشن" : "خاموش", scanFile: fs.existsSync(pick("NSFW_SCAN_MODEL", ["640m_int8.onnx"])) ? "هست" : "نیست", err: lastErr };
+}
+export const NSFW_THRESHOLD = Number(process.env.NSFW_THRESHOLD) || 0.35;
 export const NSFW_SCAN_THRESHOLD = Number(process.env.NSFW_SCAN_THRESHOLD) || 0.35;
 export const nsfwActive = () => !!fast;
 export function warmup() { return loadFast(); }

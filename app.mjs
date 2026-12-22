@@ -1,7 +1,7 @@
 // منطق حساب کاربری، رتبه‌بندی، دوستی و دعوت به بازی.
 // بدون وابستگی به Cloudflare: فقط یه «sql.exec(query, ...args)» لازم داره (توی تست با node:sqlite).
 import { makeBadCheck } from "./badwords.mjs";
-import { nudityScore, NSFW_THRESHOLD, scanBatch, NSFW_SCAN_THRESHOLD, nsfwActive } from "./nsfw.mjs";
+import { nudityScore, NSFW_THRESHOLD, scanBatch, NSFW_SCAN_THRESHOLD, nsfwActive, inspect as inspectImg, nsfwStatus } from "./nsfw.mjs";
 const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
 const KEY_RE = /^[0-9a-f]{64}$/;
 const ROOM_RE = /^[A-Z0-9]{5}$/;
@@ -39,6 +39,7 @@ export class App {
         this.buckets = new Map();     // سطل توکن (عکس، گزارش، دوست‌شدن)
         this.locks = new Map();       // قفل تدریجی رمز اشتباه
         this.nsfwOn = opts.nsfw ? () => true : nsfwActive;
+        this.inspect = opts.inspect || inspectImg;
         this.scanner = opts.scanner || scanBatch;
         this.nsfw = opts.nsfw || (async (buf) => { const v = await nudityScore(buf); return v === null ? null : { score: v, bad: v >= NSFW_THRESHOLD }; });
         this.done = new Map();        // نتیجه‌هایی که قبلاً حساب شدن (جلوگیری از حساب دوباره)
@@ -139,7 +140,7 @@ export class App {
         if (req.method === "POST") {
             try {
                 const txt = await req.text();
-                if (txt.length > (path === "/api/photo" ? 14000 : 1024)) return J({ e: "big" }, 413);
+                if (txt.length > (path === "/api/photo" ? 70000 : 1024)) return J({ e: "big" }, 413);
                 body = txt ? JSON.parse(txt) : {};
             } catch (e) { return J({ e: "bad" }, 400); }
             if (!body || typeof body !== "object") return J({ e: "bad" }, 400);
@@ -159,7 +160,7 @@ export class App {
                 if (this.limited("sk:" + ln, 60, 3600e3)) return J({ e: "rate" }, 429);
                 let o;
                 try { o = JSON.parse(String(body.d || "")); } catch { return J({ e: "bad" }, 400); }
-                const ids = ["neon", "ice", "fire", "violet", "jade", "rose"];
+                const ids = ["neon", "ice", "fire", "violet", "jade", "rose", "yalda", "xmas"];
                 const own = Array.isArray(o.o) ? [...new Set(o.o.filter((x) => ids.includes(x)))] : [];
                 if (!own.includes("neon")) own.unshift("neon");
                 const I = (v, mx) => Math.max(0, Math.min(mx, parseInt(v, 10) || 0));
@@ -184,24 +185,35 @@ export class App {
                     if (u.phlock > this.now()) return J({ e: "photolock", until: u.phlock }, 403);
                     const al = this.allow("ph:" + ln, [[3, 3 / 3600], [1, 1 / 30]]);                   // ساعتی ۳ تا، ولی پشت‌سرهم نه (۳۰ ثانیه فاصله)
                     if (!al.ok) return J({ e: "photolimit", wait: al.wait }, 429);
-                    if (typeof d !== "string" || d.length < 100 || d.length > 12000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(d)) return J({ e: "bad" }, 400);
-                    const buf = Buffer.from(d, "base64");
-                    if (!(buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff)) return J({ e: "bad" }, 400);   // فقط JPEG
-                    const h = await sha256(d);
+                    const B64 = /^[A-Za-z0-9+/]+={0,2}$/, JPG = (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+                    let d2 = d, scoreV = null, checked = false;
+                    const c = body.c;
+                    if (c !== undefined) {                                                              // نسخه‌ی ۳۲۰ پیکسلی: مدل روی همین چک می‌شه و ۹۶ پیکسلی ذخیره‌شده از همین ساخته می‌شه
+                        if (typeof c !== "string" || c.length < 500 || c.length > 60000 || !B64.test(c)) return J({ e: "bad" }, 400);
+                        const cb = Buffer.from(c, "base64");
+                        if (!JPG(cb)) return J({ e: "bad" }, 400);
+                        const ins = await this.inspect(cb);
+                        if (ins && ins.bad) return J({ e: "bad" }, 400);
+                        if (ins && ins.small) { d2 = ins.small; scoreV = ins.score; checked = true; }
+                    }
+                    if (typeof d2 !== "string" || d2.length < 100 || d2.length > 40000 || !B64.test(d2)) return J({ e: "bad" }, 400);
+                    const buf = Buffer.from(d2, "base64");
+                    if (!JPG(buf)) return J({ e: "bad" }, 400);                                          // فقط JPEG
+                    const h = await sha256(d2);
                     if (this.one("SELECT 1 AS x FROM badphotos WHERE h=?", h)) {                         // قبلاً توسط ادمین حذف شده
                         const n = (u.phbad || 0) + 1;
                         this.sql.exec("UPDATE users SET phbad=?, phlock=? WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
                         this.log("photo-blocked", ln, "strike " + n);
                         return J({ e: "photobad" }, 400);
                     }
-                    const nv = await this.nsfw(buf);                                                     // مدل سبک روی عکس ۹۶ پیکسلی
+                    const nv = checked ? (scoreV === null ? null : { score: scoreV, bad: scoreV >= NSFW_THRESHOLD }) : await this.nsfw(buf);   // مدل روی عکس ۳۲۰؛ برای کلاینت قدیمی روی ۹۶
                     if (nv && nv.bad) {
                         const n = (u.phbad || 0) + 1;
                         this.sql.exec("UPDATE users SET phbad=?, phlock=? WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
                         this.log("photo-nsfw", ln, "strike " + n + " score " + Number(nv.score || 0).toFixed(2));
                         return J({ e: n >= 3 ? "photolock" : "photobad" }, n >= 3 ? 403 : 400);
                     }
-                    this.sql.exec("UPDATE users SET photo=?, phh=?, phhid=0, phv=phv+1 WHERE lname=?", d, h, ln);
+                    this.sql.exec("UPDATE users SET photo=?, phh=?, phhid=0, phv=phv+1 WHERE lname=?", d2, h, ln);
                 }
                 this.pushWithFriends(ln);
                 return J({ me: this.me(ln), wait: d !== "" && u.g < this.minGames() ? this.minGames() : 0 });
@@ -330,7 +342,7 @@ export class App {
 
     // ---------- جشنواره و تخفیف (از پنل ادمین) ----------
     live() {
-        const SKIN_IDS = ["ice", "fire", "violet", "jade", "rose"];
+        const SKIN_IDS = ["ice", "fire", "violet", "jade", "rose", "yalda", "xmas"];
         let v = {};
         try { const r = this.one("SELECT v FROM settings WHERE k='live'"); if (r) v = JSON.parse(r.v); } catch { v = {}; }
         const t = this.now();
@@ -341,7 +353,7 @@ export class App {
         return { fest, fu: fest ? v.fu || 0 : 0, disc, du: Object.keys(disc).length ? v.du || 0 : 0, msg };
     }
     saveLive(b) {
-        const SKIN_IDS = ["ice", "fire", "violet", "jade", "rose"];
+        const SKIN_IDS = ["ice", "fire", "violet", "jade", "rose", "yalda", "xmas"];
         const t = this.now(), D = (x) => Math.max(0, Math.min(90, parseInt(x, 10) || 0));
         const fest = ["yalda", "xmas"].includes(b.fest) ? b.fest : "";
         const disc = {};
@@ -460,7 +472,7 @@ export class App {
         }
         if (path === "/api/admin/scan") {
             if (req.method === "POST") { this.scanPhotos().then((r) => console.log("[nsfw] اسکن دستی:", JSON.stringify(r))); return J({ ok: 1, started: 1 }); }
-            return J({ last: this.lastScan(), busy: !!this.scanning });
+            return J({ last: this.lastScan(), busy: !!this.scanning, nsfw: nsfwStatus() });
         }
         if (path === "/api/admin/live") {
             if (req.method === "POST") return J({ ok: 1, live: this.saveLive(body) });
