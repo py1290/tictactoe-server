@@ -10,10 +10,12 @@ const flat = (f) => new URL("./" + f, import.meta.url).pathname;      // اگه 
 const pick = (env, names) => process.env[env] || [...names.map(here), ...names.map(flat)].find((p) => fs.existsSync(p)) || here(names[0]);
 
 const mb = () => Math.round(process.memoryUsage().rss / 1048576) + "MB";
+const PAUSE = Number(process.env.NSFW_SCAN_PAUSE_MS) >= 0 && process.env.NSFW_SCAN_PAUSE_MS !== undefined ? Number(process.env.NSFW_SCAN_PAUSE_MS) : 500;
 let lastErr = "";
 let libs = null;        // { ort, jpeg } | false
 let fast = null;        // { session, size } | false
-let chain = Promise.resolve();
+let chain = Promise.resolve();       // صف آپلودها (سریع)
+let scanChain = Promise.resolve();   // صف جدا برای اسکن روزانه تا آپلودها پشت اسکن گیر نکنن
 
 async function getLibs() {
     if (libs !== null) return libs;
@@ -27,13 +29,27 @@ async function getLibs() {
 async function open(path, size) {
     const L = await getLibs();
     if (!L) return null;
-    const session = await L.ort.InferenceSession.create(path, { executionProviders: ["cpu"], graphOptimizationLevel: "all" });
+    const session = await L.ort.InferenceSession.create(path, {
+        executionProviders: ["cpu"], graphOptimizationLevel: "basic",
+        enableCpuMemArena: false, enableMemPattern: false,          // بدون آرنای حافظه: رم بعد از هر اجرا برمی‌گرده
+        intraOpNumThreads: 1, interOpNumThreads: 1                  // یک رشته: رم و CPU کمتر
+    });
     return { session, size };
 }
+let idleT = null;
+function touchFast() {                       // مدل ۳۲۰ بعد از ۳ دقیقه بی‌کاری از رم خارج می‌شه و دفعه‌ی بعد دوباره لود می‌شه
+    clearTimeout(idleT);
+    idleT = setTimeout(async () => {
+        const m = fast; fast = null;
+        try { if (m && m.session && m.session.release) await m.session.release(); } catch {}
+        console.log("[nsfw] مدل ۳۲۰ بعد از بی‌کاری آزاد شد | رم:", mb());
+    }, 3 * 60e3);
+    idleT.unref?.();
+}
 async function loadFast() {
-    if (fast !== null) return fast;
+    if (fast !== null) { if (fast) touchFast(); return fast; }
     const path = pick("NSFW_MODEL", ["nudenet.onnx", "320n.onnx"]);
-    try { fast = (await open(path, 320)) || false; if (fast) console.log("[nsfw] روشنه (آپلود):", path); }
+    try { fast = (await open(path, 320)) || false; if (fast) { console.log("[nsfw] روشنه (آپلود):", path, "| رم:", mb()); touchFast(); } }
     catch (e) { lastErr = "مدل لود نشد (" + path.split("/").pop() + "): " + String(e.message || e).slice(0, 100); console.log("[nsfw] خاموش (مدل سریع نیست):", String(e.message || e).slice(0, 120)); fast = false; }
     return fast;
 }
@@ -80,19 +96,19 @@ export async function nudityScore(buf) {
 // اسکن روزانه: مدل 640 رو لود می‌کنه، همه‌ی عکس‌ها (آرایه‌ی {id, buf}) رو می‌خونه، مدل رو آزاد می‌کنه.
 // onItem(id, score) برای هر عکس صدا زده می‌شه. اگه مدل نبود null برمی‌گردونه.
 export async function scanBatch(items, onItem) {
-    const job = chain.then(async () => {
+    const job = scanChain.then(async () => {
         const path = pick("NSFW_SCAN_MODEL", ["640m_int8.onnx"]);
         if (!fs.existsSync(path)) { console.log("[nsfw] اسکن روزانه: مدل 640 نیست:", path); return null; }
         let m = null;
         try {
-            m = await open(path, 640);
+            m = await open(path, Number(process.env.NSFW_SCAN_SIZE) || 320);   // عکس‌ها ۱۹۲ پیکسلن؛ ورودی ۳۲۰ رم رو نصف می‌کنه و سرعت رو دو برابر
             if (!m) return null;
             console.log("[nsfw] مدل 640 لود شد،", items.length, "عکس | رم:", mb());
             let n = 0;
             for (const it of items) {
                 try { await onItem(it.id, await score(m, it.buf)); n++; }
                 catch (e) { console.log("[nsfw] اسکن خطا", it.id, String(e.message || e).slice(0, 80)); }
-                await new Promise((r) => setImmediate(r));      // سرور بین عکس‌ها نفس بکشه
+                await new Promise((r) => setTimeout(r, PAUSE));      // بین عکس‌ها مکث، تا CPU برای بازی‌ها آزاد بمونه
             }
             return n;
         } finally {
@@ -105,7 +121,7 @@ export async function scanBatch(items, onItem) {
             console.log("[nsfw] مدل 640 آزاد شد | رم:", mb());
         }
     }).catch((e) => { console.log("[nsfw] اسکن خطا:", String(e.message || e).slice(0, 120)); return null; });
-    chain = job.then(() => {}, () => {});
+    scanChain = job.then(() => {}, () => {});
     return job;
 }
 
@@ -131,9 +147,16 @@ export async function inspect(buf320) {
     return run;
 }
 export function nsfwStatus() {
-    return { pkg: libs === null ? "هنوز لود نشده" : libs ? "نصب شده" : "نصب نیست", fast: fast ? "روشن" : "خاموش", scanFile: fs.existsSync(pick("NSFW_SCAN_MODEL", ["640m_int8.onnx"])) ? "هست" : "نیست", err: lastErr };
+    return { pkg: libs === null ? "هنوز لود نشده" : libs ? "نصب شده" : "نصب نیست", fast: fast ? "روشن" : fast === false ? "خاموش" : fs.existsSync(fastPath()) ? "آماده (موقع نیاز لود می‌شه)" : "خاموش (فایل نیست)", rss: mb(), scanFile: fs.existsSync(pick("NSFW_SCAN_MODEL", ["640m_int8.onnx"])) ? "هست" : "نیست", err: lastErr };
 }
 export const NSFW_THRESHOLD = Number(process.env.NSFW_THRESHOLD) || 0.35;
 export const NSFW_SCAN_THRESHOLD = Number(process.env.NSFW_SCAN_THRESHOLD) || 0.35;
-export const nsfwActive = () => !!fast;
-export function warmup() { return loadFast(); }
+const fastPath = () => pick("NSFW_MODEL", ["nudenet.onnx", "320n.onnx"]);
+export const nsfwActive = () => !process.env.NSFW_OFF && libs !== false && fast !== false && fs.existsSync(fastPath());
+// موقع بالا اومدن فقط پکیج و وجود فایل چک می‌شه (مدل لود نمی‌شه تا رم الکی اشغال نشه)
+export async function warmup() {
+    const L = await getLibs();
+    if (!L) return;
+    const p = fastPath();
+    console.log(fs.existsSync(p) ? "[nsfw] آماده: مدل موقع آپلود لود می‌شه و بعد ۳ دقیقه بی‌کاری آزاد می‌شه (" + p + ")" : "[nsfw] خاموش: فایل مدل نیست " + p);
+}
