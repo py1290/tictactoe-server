@@ -44,6 +44,7 @@ nsfwWarmup();
 // اسکن روزانه‌ی همه‌ی عکس‌ها (مدل 640). زمان آخرین اسکن توی دیتابیسه، پس با هر دیپلوی دوباره اسکن نمی‌شه.
 function planScan() {
     const DAY = 864e5;
+    if (!app.lastScan()) app.markScan();            // اولین بار اسکن خودکار نمی‌شه (رم)؛ ۲۴ ساعت بعد یا با دکمه‌ی پنل
     const wait = Math.max(5 * 60e3, app.lastScan() + DAY - Date.now());
     setTimeout(async () => {
         try { console.log("[nsfw] اسکن روزانه:", JSON.stringify(await app.scanPhotos())); } catch (e) { console.log("[nsfw] اسکن روزانه خطا:", e.message); }

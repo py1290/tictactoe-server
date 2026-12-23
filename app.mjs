@@ -57,7 +57,7 @@ export class App {
             `CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, rep TEXT, tgt TEXT, why TEXT, ctx TEXT, ver INTEGER DEFAULT 0, st TEXT DEFAULT 'open')`,
         ]) this.sql.exec(q);
         // ستون‌های جدید (برای دیتابیس‌های قدیمی؛ اگه از قبل باشن خطا رو نادیده می‌گیریم)
-        for (const c of ["warns INTEGER DEFAULT 0", "ban INTEGER DEFAULT 0", "banwhy TEXT DEFAULT ''", "notice TEXT DEFAULT ''", "autow INTEGER DEFAULT 0", "seen INTEGER DEFAULT 0", "iph TEXT DEFAULT ''", "photo TEXT DEFAULT ''", "phv INTEGER DEFAULT 0", "skj TEXT DEFAULT ''", "phh TEXT DEFAULT ''", "phbad INTEGER DEFAULT 0", "phlock INTEGER DEFAULT 0", "phhid INTEGER DEFAULT 0"]) {
+        for (const c of ["warns INTEGER DEFAULT 0", "ban INTEGER DEFAULT 0", "banwhy TEXT DEFAULT ''", "notice TEXT DEFAULT ''", "autow INTEGER DEFAULT 0", "seen INTEGER DEFAULT 0", "iph TEXT DEFAULT ''", "photo TEXT DEFAULT ''", "phv INTEGER DEFAULT 0", "skj TEXT DEFAULT ''", "phh TEXT DEFAULT ''", "phbad INTEGER DEFAULT 0", "phlock INTEGER DEFAULT 0", "phhid INTEGER DEFAULT 0", "phs INTEGER DEFAULT 0"]) {
             try { this.sql.exec("ALTER TABLE users ADD COLUMN " + c); } catch (e) {}
         }
     }
@@ -319,14 +319,17 @@ export class App {
     minGames() { return this.nsfwOn() ? 0 : PHOTO_MIN_GAMES; }
 
     // ---------- اسکن روزانه‌ی همه‌ی عکس‌ها با مدل 640 ----------
-    async scanPhotos() {
+    // فقط عکس‌هایی که از اسکن قبلی بعد آپلود/عوض شدن (phv != phs)؛ all=true همه رو از نو اسکن می‌کنه
+    async scanPhotos(all = false) {
         if (this.scanning) return { busy: 1 };
         this.scanning = true;
         try {
-            const rows = this.all("SELECT lname, photo FROM users WHERE photo!='' AND ban!=-1");
+            const rows = this.all("SELECT lname, photo, phv FROM users WHERE photo!='' AND ban!=-1" + (all ? "" : " AND phv!=phs"));
+            const ver = new Map(rows.map((r) => [r.lname, r.phv]));
             const items = rows.map((r) => ({ id: r.lname, buf: Buffer.from(r.photo, "base64") }));
             let bad = 0;
             const done = await this.scanner(items, (ln, sc) => {
+                if (sc != null) this.sql.exec("UPDATE users SET phs=? WHERE lname=? AND phv=?", ver.get(ln), ln, ver.get(ln));   // این نسخه‌ی عکس دیده شد
                 if (sc == null || sc < NSFW_SCAN_THRESHOLD) return;
                 const u = this.one("SELECT photo, phh, phbad, phlock FROM users WHERE lname=?", ln);
                 if (!u || !u.photo) return;
@@ -340,6 +343,7 @@ export class App {
             return { scanned: done, total: items.length, removed: bad };
         } finally { this.scanning = false; }
     }
+    markScan() { this.sql.exec("INSERT INTO settings (k,v) VALUES ('lastscan',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", String(this.now())); }
     lastScan() { const r = this.one("SELECT v FROM settings WHERE k='lastscan'"); return r ? Number(r.v) || 0 : 0; }
 
     // ---------- جشنواره و تخفیف (از پنل ادمین) ----------
@@ -479,7 +483,7 @@ export class App {
             return J({ score: nv ? nv.score : null, bad: nv ? !!nv.bad : null, threshold: NSFW_THRESHOLD, model: nsfwStatus().fast });
         }
         if (path === "/api/admin/scan") {
-            if (req.method === "POST") { this.scanPhotos().then((r) => console.log("[nsfw] اسکن دستی:", JSON.stringify(r))); return J({ ok: 1, started: 1 }); }
+            if (req.method === "POST") { this.scanPhotos(!!body.all).then((r) => console.log("[nsfw] اسکن دستی:", JSON.stringify(r))); return J({ ok: 1, started: 1 }); }
             return J({ last: this.lastScan(), busy: !!this.scanning, nsfw: nsfwStatus() });
         }
         if (path === "/api/admin/live") {
