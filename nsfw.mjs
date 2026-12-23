@@ -147,7 +147,23 @@ export async function inspect(buf320) {
     return run;
 }
 export function nsfwStatus() {
-    return { pkg: libs === null ? "هنوز لود نشده" : libs ? "نصب شده" : "نصب نیست", fast: fast ? "روشن" : fast === false ? "خاموش" : fs.existsSync(fastPath()) ? "آماده (موقع نیاز لود می‌شه)" : "خاموش (فایل نیست)", rss: mb(), scanFile: fs.existsSync(pick("NSFW_SCAN_MODEL", ["640m_int8.onnx"])) ? "هست" : "نیست", err: lastErr };
+    return { pkg: libs === null ? "هنوز لود نشده" : libs ? "نصب شده" : "نصب نیست", fast: fast ? "روشن" : fast === false ? "خاموش" : fs.existsSync(fastPath()) ? "آماده (موقع نیاز لود می‌شه)" : "خاموش (فایل نیست)", rss: mb(), scanFile: process.env.SCANNER_URL ? "روی سرویس جدا" : fs.existsSync(pick("NSFW_SCAN_MODEL", ["640m_int8.onnx"])) ? "هست" : "نیست", err: lastErr };
+}
+// اسکن روی سرویس جدا (SCANNER_URL + SCANNER_KEY): عکس‌ها ۲۰تا‌۲۰تا فرستاده می‌شن و مدل ۶۴۰ روی سرور دیگه اجرا می‌شه
+export async function remoteScan(items, onItem) {
+    const url = String(process.env.SCANNER_URL || "").replace(/\/+$/, ""), key = process.env.SCANNER_KEY || "";
+    let n = 0;
+    try {
+        for (let i = 0; i < items.length; i += 20) {
+            const part = items.slice(i, i + 20);
+            const r = await fetch(url + "/scan", { method: "POST", headers: { "Content-Type": "application/json", "X-Key": key }, body: JSON.stringify({ items: part.map((x) => ({ id: x.id, d: x.buf.toString("base64") })) }), signal: AbortSignal.timeout(180000) });
+            if (!r.ok) { console.log("[nsfw] سرویس اسکنر جواب نداد:", r.status); return n || null; }
+            const j = await r.json();
+            for (const s of j.scores || []) { await onItem(s.id, s.s); n++; }
+        }
+        console.log("[nsfw] اسکن روی سرویس جدا انجام شد:", n, "عکس");
+        return n;
+    } catch (e) { console.log("[nsfw] اتصال به اسکنر ناموفق:", String(e.message || e).slice(0, 100)); return n || null; }
 }
 export const NSFW_THRESHOLD = Number(process.env.NSFW_THRESHOLD) || 0.35;
 export const NSFW_SCAN_THRESHOLD = Number(process.env.NSFW_SCAN_THRESHOLD) || 0.35;

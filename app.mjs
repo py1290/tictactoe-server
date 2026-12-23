@@ -1,7 +1,7 @@
 // منطق حساب کاربری، رتبه‌بندی، دوستی و دعوت به بازی.
 // بدون وابستگی به Cloudflare: فقط یه «sql.exec(query, ...args)» لازم داره (توی تست با node:sqlite).
 import { makeBadCheck } from "./badwords.mjs";
-import { nudityScore, NSFW_THRESHOLD, scanBatch, NSFW_SCAN_THRESHOLD, nsfwActive, inspect as inspectImg, nsfwStatus } from "./nsfw.mjs";
+import { nudityScore, NSFW_THRESHOLD, scanBatch, remoteScan, NSFW_SCAN_THRESHOLD, nsfwActive, inspect as inspectImg, nsfwStatus } from "./nsfw.mjs";
 const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
 const KEY_RE = /^[0-9a-f]{64}$/;
 const ROOM_RE = /^[A-Z0-9]{5}$/;
@@ -40,7 +40,7 @@ export class App {
         this.locks = new Map();       // قفل تدریجی رمز اشتباه
         this.nsfwOn = opts.nsfw ? () => true : nsfwActive;
         this.inspect = opts.inspect || inspectImg;
-        this.scanner = opts.scanner || scanBatch;
+        this.scanner = opts.scanner || ((items, cb) => (process.env.SCANNER_URL ? remoteScan : scanBatch)(items, cb));
         this.nsfw = opts.nsfw || (async (buf) => { const v = await nudityScore(buf); return v === null ? null : { score: v, bad: v >= NSFW_THRESHOLD }; });
         this.done = new Map();        // نتیجه‌هایی که قبلاً حساب شدن (جلوگیری از حساب دوباره)
         this.claims = new Map();      // ادعای «حریفم رفت» تا تأیید یا انقضا
@@ -140,7 +140,7 @@ export class App {
         if (req.method === "POST") {
             try {
                 const txt = await req.text();
-                if (txt.length > (path === "/api/photo" ? 70000 : 1024)) return J({ e: "big" }, 413);
+                if (txt.length > (path === "/api/photo" ? 70000 : path === "/api/admin/results" ? 20000 : 1024)) return J({ e: "big" }, 413);
                 body = txt ? JSON.parse(txt) : {};
             } catch (e) { return J({ e: "bad" }, 400); }
             if (!body || typeof body !== "object") return J({ e: "bad" }, 400);
@@ -301,6 +301,8 @@ export class App {
             case "/api/admin/live":
             case "/api/admin/scan":
             case "/api/admin/pscore":
+            case "/api/admin/pending":
+            case "/api/admin/results":
             case "/api/admin/reports":
             case "/api/admin/act":
             case "/api/admin/user":
@@ -328,20 +330,23 @@ export class App {
             const ver = new Map(rows.map((r) => [r.lname, r.phv]));
             const items = rows.map((r) => ({ id: r.lname, buf: Buffer.from(r.photo, "base64") }));
             let bad = 0;
-            const done = await this.scanner(items, (ln, sc) => {
-                if (sc != null) this.sql.exec("UPDATE users SET phs=? WHERE lname=? AND phv=?", ver.get(ln), ln, ver.get(ln));   // این نسخه‌ی عکس دیده شد
-                if (sc == null || sc < NSFW_SCAN_THRESHOLD) return;
-                const u = this.one("SELECT photo, phh, phbad, phlock FROM users WHERE lname=?", ln);
-                if (!u || !u.photo) return;
-                if (u.phh) this.sql.exec("INSERT OR IGNORE INTO badphotos (h, ts) VALUES (?,?)", u.phh, this.now());
-                const n = (u.phbad || 0) + 1;
-                this.sql.exec("UPDATE users SET photo='', phh='', phhid=0, phv=phv+1, phbad=?, phlock=? WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
-                this.log("photo-scan", ln, "حذف شد، strike " + n + "، امتیاز " + Number(sc).toFixed(2));
-                bad++;
-            });
+            const done = await this.scanner(items, (ln, sc) => { if (this.scanVerdict(ln, sc, ver.get(ln))) bad++; });
             this.sql.exec("INSERT INTO settings (k,v) VALUES ('lastscan',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", String(this.now()));
             return { scanned: done, total: items.length, removed: bad };
         } finally { this.scanning = false; }
+    }
+    // نتیجه‌ی اسکن یک عکس (از مدل روی همین سرور یا از اسکریپت بیرونی): نسخه‌ی عکس دیده‌شده ثبت می‌شه و اگه امتیاز بالا بود عکس حذف می‌شه
+    scanVerdict(ln, sc, ver) {
+        if (sc == null || !Number.isFinite(Number(sc))) return false;
+        this.sql.exec("UPDATE users SET phs=? WHERE lname=? AND phv=?", ver, ln, ver);
+        if (sc < NSFW_SCAN_THRESHOLD) return false;
+        const u = this.one("SELECT photo, phh, phbad, phlock, phv FROM users WHERE lname=?", ln);
+        if (!u || !u.photo || u.phv !== ver) return false;               // عکس بین اسکن و نتیجه عوض شده
+        if (u.phh) this.sql.exec("INSERT OR IGNORE INTO badphotos (h, ts) VALUES (?,?)", u.phh, this.now());
+        const n = (u.phbad || 0) + 1;
+        this.sql.exec("UPDATE users SET photo='', phh='', phhid=0, phv=phv+1, phbad=?, phlock=? WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
+        this.log("photo-scan", ln, "حذف شد، strike " + n + "، امتیاز " + Number(sc).toFixed(2));
+        return true;
     }
     markScan() { this.sql.exec("INSERT INTO settings (k,v) VALUES ('lastscan',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", String(this.now())); }
     lastScan() { const r = this.one("SELECT v FROM settings WHERE k='lastscan'"); return r ? Number(r.v) || 0 : 0; }
@@ -475,6 +480,17 @@ export class App {
             for (const tb of ["users", "friends", "requests", "pairs", "reports", "actions"]) dump[tb] = rows("SELECT * FROM " + tb);
             for (const u of dump.users) { delete u.salt; delete u.hash; }   // رمزها توی بکاپ نیست
             return J({ at: t, ...dump });
+        }
+        if (path === "/api/admin/pending") {                                              // برای اسکریپت اسکن روی کامپیوتر: عکس‌های اسکن‌نشده
+            const rows = this.all("SELECT lname, photo, phv FROM users WHERE photo!='' AND ban!=-1 AND phv!=phs LIMIT 100");
+            const left = this.one("SELECT COUNT(*) AS n FROM users WHERE photo!='' AND ban!=-1 AND phv!=phs");
+            return J({ items: rows.map((r) => ({ u: r.lname, v: r.phv, d: r.photo })), left: left ? left.n : 0, threshold: NSFW_SCAN_THRESHOLD });
+        }
+        if (path === "/api/admin/results") {
+            let removed = 0;
+            for (const x of (Array.isArray(body.r) ? body.r : []).slice(0, 200)) if (this.scanVerdict(String(x.u || "").toLowerCase(), Number(x.s), parseInt(x.v, 10))) removed++;
+            this.markScan();
+            return J({ ok: 1, removed });
         }
         if (path === "/api/admin/pscore") {                                              // نمره‌ی مدل برای عکس ذخیره‌شده‌ی یک کاربر (برای تنظیم آستانه)
             const r = this.one("SELECT photo FROM users WHERE lname=?", String(body.u || "").toLowerCase());
