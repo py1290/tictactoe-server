@@ -147,7 +147,7 @@ export async function inspect(buf320) {
     return run;
 }
 export function nsfwStatus() {
-    return { pkg: libs === null ? "هنوز لود نشده" : libs ? "نصب شده" : "نصب نیست", fast: fast ? "روشن" : fast === false ? "خاموش" : fs.existsSync(fastPath()) ? "آماده (موقع نیاز لود می‌شه)" : "خاموش (فایل نیست)", rss: mb(), scanFile: process.env.SCANNER_URL ? "روی سرویس جدا" : fs.existsSync(pick("NSFW_SCAN_MODEL", ["640m_int8.onnx"])) ? "هست" : "نیست", err: lastErr };
+    return { pkg: libs === null ? "هنوز لود نشده" : libs ? "نصب شده" : "نصب نیست", fast: fast ? "روشن" : fast === false ? "خاموش" : fs.existsSync(fastPath()) ? "آماده (موقع نیاز لود می‌شه)" : "خاموش (فایل نیست)", rss: mb(), selfTest, scanFile: process.env.SCANNER_URL ? "روی سرویس جدا" : fs.existsSync(pick("NSFW_SCAN_MODEL", ["640m_int8.onnx"])) ? "هست" : "نیست", err: lastErr };
 }
 // اسکن روی سرویس جدا (SCANNER_URL + SCANNER_KEY): عکس‌ها ۲۰تا‌۲۰تا فرستاده می‌شن و مدل ۶۴۰ روی سرور دیگه اجرا می‌شه
 export async function remoteScan(items, onItem) {
@@ -169,10 +169,20 @@ export const NSFW_THRESHOLD = Number(process.env.NSFW_THRESHOLD) || 0.35;
 export const NSFW_SCAN_THRESHOLD = Number(process.env.NSFW_SCAN_THRESHOLD) || 0.35;
 const fastPath = () => pick("NSFW_MODEL", ["nudenet.onnx", "320n.onnx"]);
 export const nsfwActive = () => !process.env.NSFW_OFF && libs !== false && fast !== false && fs.existsSync(fastPath());
-// موقع بالا اومدن فقط پکیج و وجود فایل چک می‌شه (مدل لود نمی‌شه تا رم الکی اشغال نشه)
+// موقع بالا اومدن یک تست سریع روی یه عکس خالی اجرا می‌شه تا اگه مدل/پکیج روی Railway کار نمی‌کنه همون موقع توی لاگ و پنل ادمین معلوم بشه
+let selfTest = "";
 export async function warmup() {
     const L = await getLibs();
-    if (!L) return;
+    if (!L) { selfTest = "پکیج نیست"; return; }
     const p = fastPath();
-    console.log(fs.existsSync(p) ? "[nsfw] آماده: مدل موقع آپلود لود می‌شه و بعد ۳ دقیقه بی‌کاری آزاد می‌شه (" + p + ")" : "[nsfw] خاموش: فایل مدل نیست " + p);
+    if (!fs.existsSync(p)) { selfTest = "فایل مدل نیست"; console.log("[nsfw] خاموش: فایل مدل نیست " + p); return; }
+    try {
+        const px = new Uint8Array(64 * 64 * 4).fill(128);
+        const buf = Buffer.from(L.jpeg.encode({ data: px, width: 64, height: 64 }, 80).data);
+        const t0 = Date.now(), m = await loadFast();
+        if (!m) { selfTest = "مدل لود نشد: " + lastErr; return; }
+        const sc = await score(m, buf);
+        selfTest = "OK (نمره‌ی تست " + sc.toFixed(3) + "، " + (Date.now() - t0) + "ms)";
+        console.log("[nsfw] تست مدل:", selfTest, "| رم:", mb());
+    } catch (e) { selfTest = "خطا: " + String(e.message || e).slice(0, 120); fast = false; console.log("[nsfw] تست مدل شکست خورد:", selfTest); }
 }

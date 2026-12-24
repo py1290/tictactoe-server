@@ -207,6 +207,7 @@ export class App {
                         return J({ e: "photobad" }, 400);
                     }
                     const nv = checked ? (scoreV === null ? null : { score: scoreV, bad: scoreV >= NSFW_THRESHOLD }) : await this.nsfw(buf);   // مدل روی عکس ۳۲۰؛ برای کلاینت قدیمی روی ۹۶
+                    if (!nv && process.env.NSFW_REQUIRE === "1") { this.log("photo-down", ln, "مدل در دسترس نبود؛ آپلود رد شد"); return J({ e: "nsfwdown" }, 503); }   // حالت سخت‌گیر: بدون مدل عکس قبول نمی‌شه
                     if (nv && nv.bad) {
                         const n = (u.phbad || 0) + 1;
                         this.sql.exec("UPDATE users SET phbad=?, phlock=? WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
