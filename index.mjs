@@ -48,7 +48,7 @@ function planScan() {
     const wait = Math.max(5 * 60e3, app.lastScan() + DAY - Date.now());
     setTimeout(async () => {
         try { console.log("[nsfw] اسکن روزانه:", JSON.stringify(await app.scanPhotos())); } catch (e) { console.log("[nsfw] اسکن روزانه خطا:", e.message); }
-        planScan();
+        if (process.env.NSFW_SCAN_AUTO !== "0") planScan();          // NSFW_SCAN_AUTO=0 → اسکن خودکار روی سرور خاموش (وقتی اسکن رو روی کامپیوتر انجام می‌دی)
     }, Math.min(wait, 2 ** 31 - 1)).unref?.();
 }
 planScan();                                       // مدل چک عکس (اگه باشه) از همون اول لود می‌شه و وضعیتش توی لاگ نوشته می‌شه
@@ -69,7 +69,8 @@ const srv = http.createServer(async (q, r) => {
             return r.end("tictactoe server is running");
         }
         const chunks = []; let size = 0;
-        for await (const c of q) { size += c.length; if (size > 16384) { r.writeHead(413); return r.end(); } chunks.push(c); }
+        const CAP = url.pathname === "/api/photo" ? 90000 : url.pathname === "/api/admin/results" ? 30000 : 16384;   // عکس پروفایل با نسخه‌ی ۳۲۰ پیکسلی بزرگ‌تره
+        for await (const c of q) { size += c.length; if (size > CAP) { r.writeHead(413); return r.end(); } chunks.push(c); }
         const headers = {};
         for (const [k, v] of Object.entries(q.headers)) headers[k] = Array.isArray(v) ? v.join(",") : v;
         headers["cf-connecting-ip"] = clientIp(q);
