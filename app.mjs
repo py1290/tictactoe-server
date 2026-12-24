@@ -553,6 +553,8 @@ export class App {
             this.sql.exec("UPDATE users SET photo='', phh='', phhid=0, phbad=phbad+1, phv=phv+1 WHERE lname=?", ln);
             this.sql.exec("UPDATE users SET phlock=? WHERE lname=? AND phbad>=3", this.now() + 7 * 864e5, ln);
             this.pushWithFriends(ln);
+        } else if (a === "clearph") {                                                    // پاک کردن strikeها و قفل عکس
+            this.sql.exec("UPDATE users SET phbad=0, phlock=0 WHERE lname=?", ln);
         } else if (a === "okphoto") {
             this.sql.exec("UPDATE users SET phhid=0, phv=phv+1 WHERE lname=?", ln);
             this.pushWithFriends(ln);
