@@ -4,6 +4,8 @@ import { makeBadCheck } from "./badwords.mjs";
 import { nudityScore, NSFW_THRESHOLD, scanBatch, remoteScan, NSFW_SCAN_THRESHOLD, nsfwActive, inspect as inspectImg, nsfwStatus, nudityDetail } from "./nsfw.mjs";
 const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
 const KEY_RE = /^[0-9a-f]{64}$/;
+// نمره‌ی بین این و آستانه‌ی حذف خودکار: عکس پاک نمی‌شه و برای تصمیم ادمین ذخیره می‌شه (NSFW_REVIEW_MIN=0 یعنی خاموش)
+const NSFW_REVIEW_MIN = process.env.NSFW_REVIEW_MIN !== undefined && Number.isFinite(Number(process.env.NSFW_REVIEW_MIN)) ? Number(process.env.NSFW_REVIEW_MIN) : 0.2;
 const ROOM_RE = /^[A-Z0-9]{5}$/;
 const GID_RE = /^[A-Za-z0-9-]{6,40}$/;
 const SESSION_DAYS = 30;
@@ -18,6 +20,20 @@ const enc = new TextEncoder();
 const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
 const sha256 = async (s) => hex(await crypto.subtle.digest("SHA-256", enc.encode(s)));
 const rand = (n) => hex(crypto.getRandomValues(new Uint8Array(n)));
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[a-z]{2,}$/i;
+// ارسال ایمیل با Resend (از سرور، بیرون از ایران)؛ اگه تنظیم نشده باشه false برمی‌گردونه
+async function sendMail(to, subject, text) {
+    if (!process.env.RESEND_API_KEY || !process.env.MAIL_FROM) return false;
+    const from = process.env.MAIL_FROM_NAME ? process.env.MAIL_FROM_NAME + " <" + process.env.MAIL_FROM + ">" : process.env.MAIL_FROM;
+    try {
+        const r = await fetch("https://api.resend.com/emails", {
+            method: "POST",
+            headers: { Authorization: "Bearer " + process.env.RESEND_API_KEY, "Content-Type": "application/json" },
+            body: JSON.stringify({ from, to: [to], subject, text })
+        });
+        return r.ok;
+    } catch { return false; }
+}
 function same(a, b) {   // مقایسه‌ی زمان‌ثابت
     if (a.length !== b.length) return false;
     let d = 0;
@@ -57,7 +73,7 @@ export class App {
             `CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, rep TEXT, tgt TEXT, why TEXT, ctx TEXT, ver INTEGER DEFAULT 0, st TEXT DEFAULT 'open')`,
         ]) this.sql.exec(q);
         // ستون‌های جدید (برای دیتابیس‌های قدیمی؛ اگه از قبل باشن خطا رو نادیده می‌گیریم)
-        for (const c of ["warns INTEGER DEFAULT 0", "ban INTEGER DEFAULT 0", "banwhy TEXT DEFAULT ''", "notice TEXT DEFAULT ''", "autow INTEGER DEFAULT 0", "seen INTEGER DEFAULT 0", "iph TEXT DEFAULT ''", "photo TEXT DEFAULT ''", "phv INTEGER DEFAULT 0", "skj TEXT DEFAULT ''", "phh TEXT DEFAULT ''", "phbad INTEGER DEFAULT 0", "phlock INTEGER DEFAULT 0", "phhid INTEGER DEFAULT 0", "phs INTEGER DEFAULT 0"]) {
+        for (const c of ["warns INTEGER DEFAULT 0", "ban INTEGER DEFAULT 0", "banwhy TEXT DEFAULT ''", "notice TEXT DEFAULT ''", "autow INTEGER DEFAULT 0", "seen INTEGER DEFAULT 0", "iph TEXT DEFAULT ''", "photo TEXT DEFAULT ''", "phv INTEGER DEFAULT 0", "skj TEXT DEFAULT ''", "phh TEXT DEFAULT ''", "phbad INTEGER DEFAULT 0", "phlock INTEGER DEFAULT 0", "phhid INTEGER DEFAULT 0", "phs INTEGER DEFAULT 0", "phrev REAL DEFAULT 0", "email TEXT DEFAULT ''", "rc TEXT DEFAULT ''", "rcx INTEGER DEFAULT 0", "rca INTEGER DEFAULT 0", "pemail TEXT DEFAULT ''", "pc TEXT DEFAULT ''", "pcx INTEGER DEFAULT 0", "pca INTEGER DEFAULT 0"]) {
             try { this.sql.exec("ALTER TABLE users ADD COLUMN " + c); } catch (e) {}
         }
     }
@@ -247,6 +263,68 @@ export class App {
                 if (row.ban === -1 || row.ban > this.now()) return J({ e: "banned", until: row.ban, why: row.banwhy || "" }, 403);
                 return J({ token: await this.newSession(ln), me: this.me(ln) });
             }
+            case "/api/email": {                                       // ثبت ایمیل: اول کد به همون ایمیل می‌ره؛ تا تأیید نشه ذخیره نمی‌شه
+                const ln = await this.auth(req);
+                if (!ln) return J({ e: "auth" }, 401);
+                if (this.limited("em:" + ln, 5, 3600e3)) return J({ e: "rate" }, 429);
+                const e = typeof body.e === "string" ? body.e.trim().toLowerCase() : "";
+                if (!e) {                                              // خالی = حذف ایمیل
+                    this.sql.exec("UPDATE users SET email='', pemail='', pc='', pcx=0 WHERE lname=?", ln);
+                    return J({ me: this.me(ln) });
+                }
+                if (!EMAIL_RE.test(e)) return J({ e: "bad" }, 400);
+                if (!process.env.RESEND_API_KEY) return J({ e: "mailoff" }, 503);
+                const n = new Uint32Array(1); crypto.getRandomValues(n);
+                const code = String(100000 + (n[0] % 900000));
+                this.sql.exec("UPDATE users SET pemail=?, pc=?, pcx=?, pca=0 WHERE lname=?", e, await sha256(code + ln + this.ipSecret), this.now() + 15 * 60e3, ln);
+                const sent = await sendMail(e, "کد تأیید ایمیل", "کد تأیید ایمیل بازیابی: " + code + "\nاین کد ۱۵ دقیقه اعتبار داره. اگه شما درخواست ندادید، این پیام رو نادیده بگیرید.");
+                return J({ ok: 1, sent: sent ? 1 : 0 });
+            }
+            case "/api/email/verify": {                                // تأیید مالکیت ایمیل با کد
+                const ln = await this.auth(req);
+                if (!ln) return J({ e: "auth" }, 401);
+                if (this.limited("ev:" + ln, 10, 900e3)) return J({ e: "rate" }, 429);
+                const c = body.c;
+                if (typeof c !== "string" || !/^\d{6}$/.test(c)) return J({ e: "bad" }, 400);
+                const u = this.one("SELECT pemail, pc, pcx, pca FROM users WHERE lname=?", ln);
+                if (!u || !u.pc || u.pcx <= this.now() || u.pca >= 5) return J({ e: "nocode" }, 400);
+                if (u.pc !== await sha256(c + ln + this.ipSecret)) {
+                    this.sql.exec("UPDATE users SET pca=pca+1 WHERE lname=?", ln);
+                    return J({ e: "nocode" }, 400);
+                }
+                this.sql.exec("UPDATE users SET email=?, pemail='', pc='', pcx=0, pca=0 WHERE lname=?", u.pemail, ln);
+                return J({ me: this.me(ln) });
+            }
+            case "/api/recover/request": {                             // کد بازیابی رمز؛ هر IP حداکثر ۳ بار در ۱۵ دقیقه
+                if (this.limited("rq:" + ip, 3, 900e3)) return J({ e: "rate" }, 429);
+                const ln = String(body.u || "").toLowerCase();
+                if (!process.env.RESEND_API_KEY) return J({ e: "mailoff" }, 503);
+                const u = ln ? this.one("SELECT email, rcx FROM users WHERE lname=?", ln) : null;
+                // جواب همیشه یکیه تا نشه فهمید حساب یا ایمیل وجود داره
+                if (u && u.email && (u.rcx || 0) <= this.now()) {
+                    const n = new Uint32Array(1); crypto.getRandomValues(n);
+                    const code = String(100000 + (n[0] % 900000));
+                    this.sql.exec("UPDATE users SET rc=?, rcx=?, rca=0 WHERE lname=?", await sha256(code + ln + this.ipSecret), this.now() + 15 * 60e3, ln);
+                    await sendMail(u.email, "کد بازیابی رمز", "کد بازیابی رمز شما: " + code + "\nاین کد ۱۵ دقیقه اعتبار داره. اگه شما درخواست ندادید، این پیام رو نادیده بگیرید.");
+                }
+                return J({ ok: 1 });
+            }
+            case "/api/recover/confirm": {                             // کد + رمز جدید
+                if (this.limited("rk:" + ip, 10, 900e3)) return J({ e: "rate" }, 429);
+                const ln = String(body.u || "").toLowerCase();
+                const c = body.c, k = body.k;
+                if (typeof c !== "string" || !/^\d{6}$/.test(c) || typeof k !== "string" || !KEY_RE.test(k)) return J({ e: "bad" }, 400);
+                const u = this.one("SELECT rc, rcx, rca FROM users WHERE lname=?", ln);
+                if (!u || !u.rc || u.rcx <= this.now() || u.rca >= 5) return J({ e: "nocode" }, 400);
+                if (u.rc !== await sha256(c + ln + this.ipSecret)) {
+                    this.sql.exec("UPDATE users SET rca=rca+1 WHERE lname=?", ln);
+                    return J({ e: "nocode" }, 400);
+                }
+                const salt = rand(16);
+                this.sql.exec("UPDATE users SET salt=?, hash=?, rc='', rcx=0, rca=0 WHERE lname=?", salt, await sha256(salt + k), ln);
+                this.sql.exec("DELETE FROM sessions WHERE lname=?", ln);   // همه‌ی نشست‌های قبلی بسته بشن
+                return J({ ok: 1 });
+            }
             case "/api/me": {
                 const ln = await this.auth(req);
                 return ln ? J({ me: this.me(ln) }) : J({ e: "auth" }, 401);
@@ -303,6 +381,7 @@ export class App {
             case "/api/admin/scan":
             case "/api/admin/pscore":
             case "/api/admin/pending":
+            case "/api/admin/review":
             case "/api/admin/results":
             case "/api/admin/reports":
             case "/api/admin/act":
@@ -340,12 +419,16 @@ export class App {
     scanVerdict(ln, sc, ver) {
         if (sc == null || !Number.isFinite(Number(sc))) return false;
         this.sql.exec("UPDATE users SET phs=? WHERE lname=? AND phv=?", ver, ln, ver);
-        if (sc < NSFW_SCAN_THRESHOLD) return false;
+        if (sc < NSFW_SCAN_THRESHOLD) {
+            // نمره‌ی مشکوک ولی زیر آستانه: پاک نمی‌شه، برای تصمیم ادمین نگه داشته می‌شه
+            this.sql.exec("UPDATE users SET phrev=? WHERE lname=? AND phv=?", NSFW_REVIEW_MIN > 0 && sc >= NSFW_REVIEW_MIN ? Number(sc) : 0, ln, ver);
+            return false;
+        }
         const u = this.one("SELECT photo, phh, phbad, phlock, phv FROM users WHERE lname=?", ln);
         if (!u || !u.photo || u.phv !== ver) return false;               // عکس بین اسکن و نتیجه عوض شده
         if (u.phh) this.sql.exec("INSERT OR IGNORE INTO badphotos (h, ts) VALUES (?,?)", u.phh, this.now());
         const n = (u.phbad || 0) + 1;
-        this.sql.exec("UPDATE users SET photo='', phh='', phhid=0, phv=phv+1, phbad=?, phlock=? WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
+        this.sql.exec("UPDATE users SET photo='', phh='', phhid=0, phv=phv+1, phbad=?, phlock=?, phrev=0 WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
         this.log("photo-scan", ln, "حذف شد، strike " + n + "، امتیاز " + Number(sc).toFixed(2));
         return true;
     }
@@ -487,6 +570,24 @@ export class App {
             const left = this.one("SELECT COUNT(*) AS n FROM users WHERE photo!='' AND ban!=-1 AND phv!=phs");
             return J({ items: rows.map((r) => ({ u: r.lname, v: r.phv, d: r.photo })), left: left ? left.n : 0, threshold: NSFW_SCAN_THRESHOLD });
         }
+        if (path === "/api/admin/review") {                                              // عکس‌های نمره‌ی مشکوک (بین حد بررسی و حذف خودکار): ادمین تصمیم می‌گیره
+            if (req.method === "GET") {
+                const rows = this.all("SELECT lname, phrev, phv FROM users WHERE phrev>0 AND photo!='' ORDER BY phrev DESC LIMIT 100");
+                return J({ items: rows.map((r) => ({ u: r.lname, s: r.phrev, v: r.phv })), threshold: NSFW_SCAN_THRESHOLD, min: NSFW_REVIEW_MIN });
+            }
+            const ln = String(body.u || "").toLowerCase();
+            const u = this.one("SELECT photo, phh, phbad, phlock FROM users WHERE lname=?", ln);
+            if (!u) return J({ e: "nouser" }, 404);
+            if (body.act === "del") {
+                if (u.phh) this.sql.exec("INSERT OR IGNORE INTO badphotos (h, ts) VALUES (?,?)", u.phh, this.now());
+                const n = (u.phbad || 0) + 1;
+                this.sql.exec("UPDATE users SET photo='', phh='', phhid=0, phv=phv+1, phbad=?, phlock=?, phrev=0 WHERE lname=?", n, n >= 3 ? this.now() + 7 * 864e5 : u.phlock, ln);
+                this.log("photo-review", ln, "حذف شد با تصمیم ادمین، strike " + n);
+                return J({ ok: 1 });
+            }
+            if (body.act === "keep") { this.sql.exec("UPDATE users SET phrev=0 WHERE lname=?", ln); this.log("photo-review", ln, "نگه داشته شد با تصمیم ادمین"); return J({ ok: 1 }); }
+            return J({ e: "bad" }, 400);
+        }
         if (path === "/api/admin/results") {
             let removed = 0;
             for (const x of (Array.isArray(body.r) ? body.r : []).slice(0, 200)) if (this.scanVerdict(String(x.u || "").toLowerCase(), Number(x.s), parseInt(x.v, 10))) removed++;
@@ -583,8 +684,8 @@ export class App {
     }
 
     me(ln) {
-        const r = this.one("SELECT name, avatar, phv, skj, rating, w, l, d, photo FROM users WHERE lname=?", ln);
-        return r && { name: r.name, avatar: r.avatar, ph: r.phv, pimg: r.photo ? "data:image/jpeg;base64," + r.photo : "", sk: r.skj, rating: r.rating, w: r.w, l: r.l, d: r.d };
+        const r = this.one("SELECT name, avatar, phv, skj, rating, w, l, d, photo, email FROM users WHERE lname=?", ln);
+        return r && { em: !!r.email, name: r.name, avatar: r.avatar, ph: r.phv, pimg: r.photo ? "data:image/jpeg;base64," + r.photo : "", sk: r.skj, rating: r.rating, w: r.w, l: r.l, d: r.d };
     }
     async newSession(ln) {
         const t = rand(32);
