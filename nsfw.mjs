@@ -4,7 +4,10 @@
 //     مدل اسکن فقط موقع اسکن لود می‌شه و بعدش آزاد می‌شه تا رم Railway اشغال نمونه.
 //   ENV: NSFW_MODEL / NSFW_SCAN_MODEL (مسیر)   NSFW_THRESHOLD=0.40   NSFW_SCAN_THRESHOLD=0.35   NSFW_OFF=1
 import fs from "node:fs";
-const EXPOSED = [2, 3, 4, 6, 14];   // BUTTOCKS / FEMALE_BREAST / FEMALE_GENITALIA / ANUS / MALE_GENITALIA (همه "EXPOSED")
+const EXPOSED = [2, 3, 4, 6, 14];
+// بخش‌های «COVERED» (مثلاً سینه‌ی پوشیده) هم حساب می‌شن ولی با وزن کمتر؛ NSFW_COVERED_W (پیش‌فرض ۰.۵)
+const COVERED = [0, 16, 17];   // FEMALE_GENITALIA_COVERED / FEMALE_BREAST_COVERED / BUTTOCKS_COVERED
+const COVERED_W = process.env.NSFW_COVERED_W !== undefined && Number.isFinite(Number(process.env.NSFW_COVERED_W)) ? Number(process.env.NSFW_COVERED_W) : 0.5;   // BUTTOCKS / FEMALE_BREAST / FEMALE_GENITALIA / ANUS / MALE_GENITALIA (همه "EXPOSED")
 const here = (f) => new URL("./models/" + f, import.meta.url).pathname;
 const flat = (f) => new URL("./" + f, import.meta.url).pathname;      // اگه پوشه‌ی models نساختی، کنار app.mjs هم پیدا می‌شه
 const pick = (env, names) => process.env[env] || [...names.map(here), ...names.map(flat)].find((p) => fs.existsSync(p)) || here(names[0]);
@@ -83,7 +86,9 @@ async function scoreAll(m, buf) {                    // بیشینه‌ی امت
 }
 async function score(m, buf) {
     const per = await scoreAll(m, buf);
-    return Math.max(0, ...EXPOSED.map((c) => per[c] || 0));
+    const exp = Math.max(0, ...EXPOSED.map((c) => per[c] || 0));
+    const cov = Math.max(0, ...COVERED.map((c) => per[c] || 0));
+    return Math.max(exp, cov * COVERED_W);
 }
 // برای پنل ادمین: مدل روی این عکس چی می‌بینه؟ (کلاس‌ها با امتیاز بالای ۰.۰۵)
 export async function nudityDetail(buf) {
