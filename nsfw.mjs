@@ -68,19 +68,33 @@ function toTensor(L, buf, size) {
     }
     return new L.ort.Tensor("float32", out, [1, 3, size, size]);
 }
-async function score(m, buf) {
+const LABELS = ["FEMALE_GENITALIA_COVERED", "FACE_FEMALE", "BUTTOCKS_EXPOSED", "FEMALE_BREAST_EXPOSED", "FEMALE_GENITALIA_EXPOSED", "MALE_BREAST_EXPOSED", "ANUS_EXPOSED", "FEET_EXPOSED", "BELLY_COVERED", "FEET_COVERED", "ARMPITS_COVERED", "ARMPITS_EXPOSED", "FACE_MALE", "BELLY_EXPOSED", "MALE_GENITALIA_EXPOSED", "ANUS_COVERED", "FEMALE_BREAST_COVERED", "BUTTOCKS_COVERED"];
+async function scoreAll(m, buf) {                    // بیشینه‌ی امتیاز هر کلاس روی کل عکس
     const L = await getLibs();
     const res = await m.session.run({ [m.session.inputNames[0]]: toTensor(L, buf, m.size) });
     const t = res[m.session.outputNames[0]];
-    const [, a, b] = t.dims;                       // [1, 4+کلاس‌ها, N] یا [1, N, 4+کلاس‌ها]
-    const chFirst = a < b, C = chFirst ? a : b, N = chFirst ? b : a;
-    let best = 0;
-    for (let n = 0; n < N; n++) for (const c of EXPOSED) {
-        if (4 + c >= C) continue;
+    const [, a, b] = t.dims, chFirst = a < b, C = chFirst ? a : b, N = chFirst ? b : a;
+    const per = new Array(Math.max(0, C - 4)).fill(0);
+    for (let n = 0; n < N; n++) for (let c = 0; c < per.length; c++) {
         const v = chFirst ? t.data[(4 + c) * N + n] : t.data[n * C + 4 + c];
-        if (v > best) best = v;
+        if (v > per[c]) per[c] = v;
     }
-    return best;
+    return per;
+}
+async function score(m, buf) {
+    const per = await scoreAll(m, buf);
+    return Math.max(0, ...EXPOSED.map((c) => per[c] || 0));
+}
+// برای پنل ادمین: مدل روی این عکس چی می‌بینه؟ (کلاس‌ها با امتیاز بالای ۰.۰۵)
+export async function nudityDetail(buf) {
+    const run = chain.then(async () => {
+        const m = await loadFast();
+        if (!m) return null;
+        const per = await scoreAll(m, buf);
+        return per.map((v, i) => [LABELS[i] || "کلاس " + i, v]).filter((x) => x[1] >= 0.05).sort((p, q) => q[1] - p[1]).slice(0, 8).map((x) => x[0] + " " + x[1].toFixed(2));
+    }).catch(() => null);
+    chain = run.then(() => {}, () => {});
+    return run;
 }
 
 // موقع آپلود: امتیاز بیشینه‌ی بخش‌های «EXPOSED» (۰ تا ۱)؛ null یعنی چک خاموشه

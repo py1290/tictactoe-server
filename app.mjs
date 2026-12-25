@@ -1,7 +1,7 @@
 // منطق حساب کاربری، رتبه‌بندی، دوستی و دعوت به بازی.
 // بدون وابستگی به Cloudflare: فقط یه «sql.exec(query, ...args)» لازم داره (توی تست با node:sqlite).
 import { makeBadCheck } from "./badwords.mjs";
-import { nudityScore, NSFW_THRESHOLD, scanBatch, remoteScan, NSFW_SCAN_THRESHOLD, nsfwActive, inspect as inspectImg, nsfwStatus } from "./nsfw.mjs";
+import { nudityScore, NSFW_THRESHOLD, scanBatch, remoteScan, NSFW_SCAN_THRESHOLD, nsfwActive, inspect as inspectImg, nsfwStatus, nudityDetail } from "./nsfw.mjs";
 const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
 const KEY_RE = /^[0-9a-f]{64}$/;
 const ROOM_RE = /^[A-Z0-9]{5}$/;
@@ -497,7 +497,8 @@ export class App {
             const r = this.one("SELECT photo FROM users WHERE lname=?", String(body.u || "").toLowerCase());
             if (!r || !r.photo) return J({ e: "nophoto" }, 404);
             const nv = await this.nsfw(Buffer.from(r.photo, "base64"));
-            return J({ score: nv ? nv.score : null, bad: nv ? !!nv.bad : null, threshold: NSFW_THRESHOLD, model: nsfwStatus().fast });
+            const det = await nudityDetail(Buffer.from(r.photo, "base64"));
+            return J({ score: nv ? nv.score : null, bad: nv ? !!nv.bad : null, threshold: NSFW_THRESHOLD, model: nsfwStatus().fast, seen: det });
         }
         if (path === "/api/admin/scan") {
             if (req.method === "POST") { this.scanPhotos(!!body.all).then((r) => console.log("[nsfw] اسکن دستی:", JSON.stringify(r))); return J({ ok: 1, started: 1 }); }
